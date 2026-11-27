@@ -38,6 +38,9 @@ type Program struct {
 
 // Parse reads a flow without executing it. A flow header is optional.
 func Parse(source string, options Options) (*Program, error) {
+	if len(source) > 1024*1024 {
+		return nil, fmt.Errorf("flow exceeds the 1 MiB source limit")
+	}
 	p := &Program{Name: "flow"}
 	scanner := bufio.NewScanner(strings.NewReader(source))
 	scanner.Buffer(make([]byte, 4096), 1024*1024)

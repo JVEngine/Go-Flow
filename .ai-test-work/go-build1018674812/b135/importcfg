@@ -1,8 +1,0 @@
-# import config
-packagefile crypto/cipher=/home/runner/.cache/go-build/7b/7b0cc1a5e62ae7643b798bd9de144f5a34d7a0f7ff8baf8a134d8c0ce43c9971-d
-packagefile crypto/internal/fips140/alias=/home/runner/.cache/go-build/ca/ca25d4fcd0fad14ee9096c3bdb737133d162f098af88d305510572886556cdab-d
-packagefile crypto/internal/fips140only=/home/runner/.cache/go-build/39/393260160f7dc285679c5a5aab992f33a03275ba56e6e0d36eeaaf0f5c2c41e8-d
-packagefile errors=/home/runner/.cache/go-build/56/56ae96eb07ddc6bf49c0371c2bf806a16aaf5ce315b1d2e58323c3c5cab9e845-d
-packagefile internal/byteorder=/home/runner/.cache/go-build/09/09d5f89264888a7b5b21747db7467ff0490ddf8807bc56a6b375095aeec6ac17-d
-packagefile strconv=/home/runner/.cache/go-build/09/09fc5c2d49473938652e296bece2cc63f01af4ece3d1a0bf1dd5a9d5764e8d10-d
-packagefile sync=/home/runner/.cache/go-build/51/51d63765a4ca56454d9f8438eed3f58b39530f0306b87e99601cd3c853446235-d

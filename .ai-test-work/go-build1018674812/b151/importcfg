@@ -1,9 +1,0 @@
-# import config
-importmap golang.org/x/crypto/cryptobyte/asn1=vendor/golang.org/x/crypto/cryptobyte/asn1
-packagefile encoding/asn1=/home/runner/work/Go-Flow/Go-Flow/.ai-test-work/go-build1018674812/b152/_pkg_.a
-packagefile errors=/home/runner/.cache/go-build/56/56ae96eb07ddc6bf49c0371c2bf806a16aaf5ce315b1d2e58323c3c5cab9e845-d
-packagefile fmt=/home/runner/.cache/go-build/4d/4d07f34e34307dd2f3ccbd53a6ff5df1497d15fd9952f2548c460a2f055673d8-d
-packagefile vendor/golang.org/x/crypto/cryptobyte/asn1=/home/runner/work/Go-Flow/Go-Flow/.ai-test-work/go-build1018674812/b154/_pkg_.a
-packagefile math/big=/home/runner/.cache/go-build/fd/fd860bff8338825a4c81129e4109cfdaa07e7d2a25e53a2ecaab699d11780f7c-d
-packagefile reflect=/home/runner/.cache/go-build/69/6919381bbc0c5a6115e700b7cbaa7ab2c56795bacfeffe527437084f1799d80e-d
-packagefile time=/home/runner/.cache/go-build/c3/c351d7a4daf1d50b1e8fdb6c92c1950a0ea2b0e754e5bfce380eabe84011f2ac-d

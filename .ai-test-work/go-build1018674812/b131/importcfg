@@ -1,6 +1,0 @@
-# import config
-packagefile errors=/home/runner/.cache/go-build/56/56ae96eb07ddc6bf49c0371c2bf806a16aaf5ce315b1d2e58323c3c5cab9e845-d
-packagefile internal/byteorder=/home/runner/.cache/go-build/09/09d5f89264888a7b5b21747db7467ff0490ddf8807bc56a6b375095aeec6ac17-d
-packagefile internal/chacha8rand=/home/runner/.cache/go-build/a2/a252fb8f06a339c1e20311686e841897203a0b1f939887231c817d1c33c649f5-d
-packagefile math=/home/runner/.cache/go-build/2d/2d39d5050a1b66dfb972cc04e104f9102545796884128d08e99f72ed9e5f8800-d
-packagefile math/bits=/home/runner/.cache/go-build/5a/5aee18e61b4bf8e7f3ffa331ce61e9dc70b03499ff3f9888fbb2b21f56362164-d
