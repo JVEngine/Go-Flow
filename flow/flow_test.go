@@ -139,3 +139,16 @@ func TestConstantExpansionLimit(t *testing.T) {
 		t.Fatal("deep expressions must be rejected", err)
 	}
 }
+
+func TestConstAlias(t *testing.T) {
+	got, err := Compile("const price be 12\nsay price")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(got, "const price = 12") {
+		t.Fatalf("const was not compiled as a Go constant:\n%s", got)
+	}
+	if _, err := Compile("const price to 12\nsay price"); err == nil {
+		t.Fatal("const accepted the wrong keyword")
+	}
+}

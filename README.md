@@ -50,6 +50,7 @@ lowercase. There are no trailing semicolons.
 | `flow "name"` | Optional first statement naming the flow |
 | `let name be expression` | Define an immutable binding |
 | `set name to expression` | Alias for `let`, **not** reassignment |
+| `const name be expression` | English alias for `let`, matching Go's `const` |
 | `say expression` / `print expression` | Print a value followed by a newline |
 | `expect condition` / `assert condition` | Stop with an error if a boolean condition is false |
 
@@ -83,6 +84,23 @@ Assertions are runtime checks, not proofs of a user's natural-language intent.
 An assertion failure stops subsequent statements, but does not undo earlier
 output. AI generation itself is probabilistic; reproducibility starts with the
 saved, reviewed flow, not with the prompt.
+
+## GitHub language recognition
+
+The repository's `.gitattributes` maps `*.flow` to GitHub's `Go` language
+(`*.flow linguist-language=Go`), so GitHub highlights flows with Go keywords.
+To use it in another repository, copy that line into its `.gitattributes`.
+Use `linguist-language=Go` rather than a custom name, because linguist only
+accepts languages it already knows. Highlighting updates after GitHub
+re-indexes the repository.
+
+## Default LLM and fallback
+
+`gflow generate` first uses the offline local model when `-local-model` is set.
+If no external LLM is configured and generation fails, it prints the options:
+use an external endpoint (`-endpoint`), an external LLM CLI (`-llm-cli`), or
+another local model (`-local-model` with `-local-cli`). The generated flow is
+always checked with `flow.Compile` before it is returned.
 
 ## CLI
 

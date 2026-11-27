@@ -106,11 +106,11 @@ func Parse(source string, options Options) (*Program, error) {
 		}
 		s := Statement{Line: line}
 		switch {
-		case strings.HasPrefix(text, "let "), strings.HasPrefix(text, "set "):
+		case strings.HasPrefix(text, "let "), strings.HasPrefix(text, "const "), strings.HasPrefix(text, "set "):
 			parts := strings.Fields(text)
-			if len(parts) < 4 || (parts[0] == "let" && parts[2] != "be") ||
+			if len(parts) < 4 || ((parts[0] == "let" || parts[0] == "const") && parts[2] != "be") ||
 				(parts[0] == "set" && parts[2] != "to") {
-				return fail("use 'let name be expression' or 'set name to expression'")
+				return fail("use 'let name be expression', 'const name be expression', or 'set name to expression'")
 			}
 			s.Kind, s.Name = "let", parts[1]
 			if !token.IsIdentifier(s.Name) || s.Name == "_" || reserved(s.Name) || names[s.Name] {

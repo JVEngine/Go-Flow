@@ -135,6 +135,11 @@ func command(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		}
 		source, err := generator.Generate(ctx, *prompt)
 		if err != nil {
+			if generator.External == nil {
+				return fmt.Errorf("%w\nChoose another LLM: rerun with -endpoint URL or -llm-cli COMMAND (external), "+
+					"or -local-model PATH with -local-cli COMMAND (another local model); "+
+					"or write the flow by hand and use gflow check", err)
+			}
 			return err
 		}
 		return writeOutput(*output, source+"\n", stdout)

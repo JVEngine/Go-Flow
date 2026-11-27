@@ -108,3 +108,11 @@ func TestInputCancellation(t *testing.T) {
 		t.Fatal("cancellation did not close the reader", err)
 	}
 }
+
+func TestGenerateFallbackOptions(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	err := command(context.Background(), []string{"generate", "-prompt", "make a total"}, strings.NewReader(""), &stdout, &stderr)
+	if err == nil || !strings.Contains(err.Error(), "-endpoint") || !strings.Contains(err.Error(), "-llm-cli") {
+		t.Fatal("generate without an LLM must list external and other-LLM options", err)
+	}
+}
