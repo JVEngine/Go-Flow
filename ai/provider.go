@@ -21,10 +21,11 @@ const defaultLimit int64 = 1 << 20
 
 // SystemInstruction restricts generation to the pure flow language.
 const SystemInstruction = `Output only flow syntax, without explanations or markdown:
-flow "name";
-let identifier be Go-expression;
-say Go-expression;
-expect boolean-Go-expression;
+flow "name"
+let identifier be Go-expression
+say Go-expression
+expect boolean-Go-expression
+Use one statement per line, with no semicolons.
 Use only pure expressions: literals, arithmetic, comparisons, booleans,
 identifiers, len, and conversions int64, uint64, float64, string, bool.
 Never emit imports, native Go blocks, function definitions, or side effects.
@@ -46,6 +47,7 @@ type HTTPProvider struct {
 }
 
 func (p HTTPProvider) Generate(ctx context.Context, prompt string) (string, error) {
+	prompt = strings.TrimPrefix(prompt, SystemInstruction+"\n\nUser request:\n")
 	u, err := url.Parse(p.URL)
 	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Fragment != "" {
 		return "", errors.New("AI HTTP endpoint must be an explicit http(s) URL without user information or fragment")
@@ -152,7 +154,7 @@ func (p CLIProvider) Generate(ctx context.Context, prompt string) (string, error
 		return "", err
 	}
 	cmd := exec.CommandContext(ctx, p.Command, p.Args...)
-	cmd.Stdin = strings.NewReader(SystemInstruction + "\n\nUser request:\n" + prompt + "\n")
+	cmd.Stdin = strings.NewReader(instruct(prompt) + "\n")
 	stdout, stderr := &boundedBuffer{limit: limit}, &boundedBuffer{limit: limit}
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	cmd.WaitDelay = time.Second
@@ -174,19 +176,21 @@ func (p CLIProvider) Generate(ctx context.Context, prompt string) (string, error
 }
 
 type boundedBuffer struct {
-	bytes.Buffer
+	data     bytes.Buffer
 	limit    int64
 	exceeded bool
 }
 
+func (b *boundedBuffer) String() string { return b.data.String() }
+
 func (b *boundedBuffer) Write(p []byte) (int, error) {
 	n := len(p)
-	remaining := b.limit - int64(b.Len())
+	remaining := b.limit - int64(b.data.Len())
 	if int64(n) > remaining {
 		b.exceeded = true
 		p = p[:int(remaining)]
 	}
-	_, _ = b.Buffer.Write(p)
+	_, _ = b.data.Write(p)
 	return n, nil
 }
 
@@ -202,8 +206,9 @@ func outputLimit(limit int64) (int64, error) {
 
 // LocalProvider wraps an installed llama.cpp-compatible CLI and an existing
 // local model. It does not download models or bundle a trained model.
-// CLI.Command defaults to llama-cli. Standard input via /dev/stdin requires
-// a Unix-like runtime. Additional CLI.Args must not select remote resources.
+// CLI.Command defaults to llama-cli. A private prompt file in the OS temporary
+// directory is removed after the subprocess exits. Additional CLI.Args must
+// not select remote resources.
 type LocalProvider struct {
 	CLI       CLIProvider
 	ModelPath string
@@ -224,13 +229,23 @@ func (p LocalProvider) Generate(ctx context.Context, prompt string) (string, err
 			return "", fmt.Errorf("local AI argument %q cannot override offline model or prompt configuration", flag)
 		}
 	}
+	file, err := os.CreateTemp("", "gflow-ai-prompt-")
+	if err != nil {
+		return "", errors.New("could not create private local AI prompt file")
+	}
+	defer os.Remove(file.Name())
+	_, writeErr := io.WriteString(file, instruct(prompt)+"\n")
+	closeErr := file.Close()
+	if writeErr != nil || closeErr != nil {
+		return "", errors.New("could not write private local AI prompt file")
+	}
 	cli := p.CLI
 	if cli.Command == "" {
 		cli.Command = "llama-cli"
 	}
 	cli.Args = append(append([]string(nil), cli.Args...),
-		"--offline", "--model", p.ModelPath, "--file", "/dev/stdin",
-		"--no-conversation", "--no-display-prompt", "--simple-io", "--log-disable")
+		"--offline", "--model", p.ModelPath, "--file", file.Name(),
+		"--single-turn", "--no-display-prompt", "--simple-io", "--log-disable")
 	return cli.Generate(ctx, prompt)
 }
 
@@ -256,7 +271,7 @@ func (g Generator) Generate(ctx context.Context, prompt string) (string, error) 
 	if provider == nil {
 		return "", errors.New("no AI provider configured")
 	}
-	text, err := provider.Generate(ctx, SystemInstruction+"\n\nUser request:\n"+prompt)
+	text, err := provider.Generate(ctx, instruct(prompt))
 	if err != nil {
 		return "", fmt.Errorf("generate flow: %w", err)
 	}
@@ -271,6 +286,13 @@ func (g Generator) Generate(ctx context.Context, prompt string) (string, error) 
 		return "", fmt.Errorf("invalid generated flow: %w", err)
 	}
 	return text, nil
+}
+
+func instruct(prompt string) string {
+	if strings.HasPrefix(prompt, SystemInstruction+"\n\nUser request:\n") {
+		return prompt
+	}
+	return SystemInstruction + "\n\nUser request:\n" + prompt
 }
 
 func stripFence(text string) string {

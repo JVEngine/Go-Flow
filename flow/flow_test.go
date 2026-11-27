@@ -1,6 +1,7 @@
 package flow
 
 import (
+	"fmt"
 	"go/parser"
 	"go/token"
 	"strings"
@@ -111,8 +112,30 @@ func TestParseRepresentation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	if p.Name != "Name" || len(p.Statements) != 2 || p.Statements[0].Line != 2 ||
 		p.Statements[0].Name != "x" || p.Statements[1].Kind != "say" {
 		t.Fatalf("unexpected IR: %+v", p)
+	}
+}
+
+func TestSourceLimit(t *testing.T) {
+	if _, err := Compile(strings.Repeat("#\n", (1<<19)+1)); err == nil {
+		t.Fatal("accepted oversized source")
+	}
+}
+
+func TestConstantExpansionLimit(t *testing.T) {
+	source := "let s0 be \"x\"\n"
+	for i := 1; i <= 30; i++ {
+		source += fmt.Sprintf("let s%d be s%d + s%d\n", i, i-1, i-1)
+	}
+	source += "say len(s30)"
+	if _, err := Compile(source); err == nil || !strings.Contains(err.Error(), "budget") {
+		t.Fatal("exponential string expansion must be rejected before type checking", err)
+	}
+	source = "say " + strings.Repeat("(", 300) + "1" + strings.Repeat(")", 300)
+	if _, err := Compile(source); err == nil || !strings.Contains(err.Error(), "complexity") {
+		t.Fatal("deep expressions must be rejected", err)
 	}
 }

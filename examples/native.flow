@@ -1,0 +1,10 @@
+flow "Native Go extension"
+use "strings"
+go
+func greeting(name string) string {
+	return strings.ToUpper("hello " + name)
+}
+end go
+let message be greeting("world")
+expect message == "HELLO WORLD"
+say message

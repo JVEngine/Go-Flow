@@ -1,0 +1,7 @@
+flow "Shopping total"
+let price be 12
+let quantity be 3
+let total be price * quantity
+expect total == 36
+say "Total:"
+say total

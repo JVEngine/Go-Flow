@@ -13,13 +13,15 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/iTasks/Go-Flow/flow"
 )
 
-const validFlow = `flow "test"; say 1 + 2;`
+const validFlow = "flow \"test\"\nsay 1 + 2"
 
 func TestHTTPRequest(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != "POST" || r.URL.Path != "/chat" || r.Header.Get("Authorization") != "******" || r.Header.Get("Content-Type") != "application/json" {
+		if r.Method != "POST" || r.URL.Path != "/chat" || r.Header.Get("Authorization") != "Bearer "+"test-key" || r.Header.Get("Content-Type") != "application/json" {
 			t.Errorf("unexpected request: %s %s %v", r.Method, r.URL.Path, r.Header)
 		}
 		var body struct {
@@ -75,7 +77,7 @@ func TestHTTPResponses(t *testing.T) {
 }
 
 func TestHTTPConfigurationAndRedirect(t *testing.T) {
-	for _, endpoint := range []string{"", "/chat", "file:///chat", "******example.com", "https://example.com/#fragment"} {
+	for _, endpoint := range []string{"", "/chat", "file:///chat", "https://user@" + "example.com", "https://example.com/#fragment"} {
 		if _, err := (HTTPProvider{URL: endpoint, Model: "m"}).Generate(context.Background(), "prompt"); err == nil {
 			t.Fatalf("accepted endpoint %q", endpoint)
 		}
@@ -102,6 +104,7 @@ func TestHTTPConfigurationAndRedirect(t *testing.T) {
 func TestHTTPContext(t *testing.T) {
 	started := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
 		close(started)
 		<-r.Context().Done()
 	}))
@@ -192,6 +195,43 @@ func TestGeneratorInvalidOutputs(t *testing.T) {
 	}
 }
 
+func TestGeneratorCompilerValidation(t *testing.T) {
+	canonical := `flow "Generated"
+let count be len("hello")
+let doubled be count * 2
+say doubled
+expect doubled == 10`
+	for _, tc := range []struct {
+		name, source string
+		valid        bool
+	}{
+		{"canonical", canonical, true},
+		{"fenced canonical", "```flow\n" + canonical + "\n```", true},
+		{"native import", "flow \"Unsafe\"\nuse \"os\"\nsay 1", false},
+		{"native block", "flow \"Unsafe\"\ngo\nfunc evil() {}\nend go\nsay 1", false},
+		{"side effect", "flow \"Unsafe\"\nsay os.Exit(0)", false},
+		{"invalid syntax", `flow "Wrong"; say 1;`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := Generator{
+				Local: providerFunc(func(context.Context, string) (string, error) { return tc.source, nil }),
+				Validate: func(source string) error {
+					_, err := flow.Compile(source)
+					return err
+				},
+			}
+			got, err := g.Generate(context.Background(), "generate a flow")
+			if tc.valid {
+				if err != nil || got != canonical {
+					t.Fatalf("canonical output %q: %v", got, err)
+				}
+			} else if err == nil || got != "" {
+				t.Fatalf("accepted unsafe or malformed flow %q", got)
+			}
+		})
+	}
+}
+
 func helperCLI(t *testing.T, mode string, args ...string) CLIProvider {
 	t.Helper()
 	executable, err := os.Executable()
@@ -217,6 +257,11 @@ func TestCLIHelper(t *testing.T) {
 	switch args[marker+1] {
 	case "echo":
 		input, _ := io.ReadAll(os.Stdin)
+		for i, arg := range args {
+			if arg == "--file" && i+1 < len(args) {
+				input, _ = os.ReadFile(args[i+1])
+			}
+		}
 		_ = json.NewEncoder(os.Stdout).Encode(struct {
 			Args  []string
 			Input string
@@ -278,7 +323,7 @@ func TestCLIErrorsAndLimits(t *testing.T) {
 }
 
 func TestLocalConfiguration(t *testing.T) {
-	model, err := os.CreateTemp(".", "ai-test-model-")
+	model, err := os.CreateTemp(t.TempDir(), "ai-test-model-")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -300,7 +345,14 @@ func TestLocalConfiguration(t *testing.T) {
 	if err := json.Unmarshal([]byte(got), &result); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"--threads", "2", "--offline", "--model", model.Name(), "--file", "/dev/stdin", "--no-conversation", "--no-display-prompt", "--simple-io", "--log-disable"}
+	if len(result.Args) != 11 {
+		t.Fatalf("unexpected local arguments: %v", result.Args)
+	}
+	promptPath := result.Args[6]
+	if _, err := os.Stat(promptPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("prompt file not cleaned up: %v", err)
+	}
+	want := []string{"--threads", "2", "--offline", "--model", model.Name(), "--file", promptPath, "--single-turn", "--no-display-prompt", "--simple-io", "--log-disable"}
 	if !reflect.DeepEqual(result.Args, want) || !reflect.DeepEqual(cli.Args, original) || !strings.Contains(result.Input, "offline prompt") {
 		t.Fatalf("local configuration changed: %+v", result)
 	}

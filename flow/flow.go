@@ -49,6 +49,9 @@ func Parse(source string, options Options) (*Program, error) {
 	inGo := false
 	var native strings.Builder
 	names := map[string]bool{}
+	stringSizes := map[string]int{}
+	expansionBudget := 1 << 20
+	nodeBudget := 10000
 	for scanner.Scan() {
 		line++
 		text := strings.TrimSpace(scanner.Text())
@@ -126,13 +129,23 @@ func Parse(source string, options Options) (*Program, error) {
 		default:
 			return fail("unknown statement; use flow, let, say, or expect")
 		}
+		if !options.AllowGo && len(s.Expression) > 4096 {
+			return fail("pure expression exceeds the 4 KiB limit")
+		}
 		expr, err := parser.ParseExpr(s.Expression)
 		if err != nil {
 			return fail("invalid Go expression: " + err.Error())
 		}
 		if !options.AllowGo {
+			size, err := expressionSize(expr, stringSizes, &nodeBudget, &expansionBudget, 0)
+			if err != nil {
+				return fail(err.Error())
+			}
 			if err := pureExpression(expr, names); err != nil {
 				return fail(err.Error())
+			}
+			if s.Kind == "let" {
+				stringSizes[s.Name] = size
 			}
 		}
 		if s.Kind == "let" {
@@ -156,7 +169,7 @@ func Parse(source string, options Options) (*Program, error) {
 func reserved(name string) bool {
 	switch name {
 	case "true", "false", "nil", "len", "int64", "uint64", "float64", "string", "bool",
-		"fmt", "main", "init", "goFlowOutput":
+		"fmt", "main", "init", "goFlowOutput", "goFlowOS":
 		return true
 	}
 	return types.Universe.Lookup(name) != nil
@@ -170,6 +183,7 @@ func pureExpression(expr ast.Expr, names map[string]bool) error {
 		if names[e.Name] || e.Name == "true" || e.Name == "false" {
 			return nil
 		}
+
 		return fmt.Errorf("undefined binding %q", e.Name)
 	case *ast.ParenExpr:
 		return pureExpression(e.X, names)
@@ -194,6 +208,59 @@ func pureExpression(expr ast.Expr, names map[string]bool) error {
 		}
 	}
 	return fmt.Errorf("expression is not allowed in a pure flow")
+}
+
+// Bound string expansion without materializing constants. Go's type checker
+// otherwise expands even tiny exponentially growing concatenation programs.
+func expressionSize(expr ast.Expr, sizes map[string]int, nodes, budget *int, depth int) (int, error) {
+	*nodes--
+	if *nodes < 0 || depth > 256 {
+		return 0, fmt.Errorf("flow expression complexity exceeds the budget")
+	}
+	size := 0
+	switch e := expr.(type) {
+	case *ast.BasicLit:
+		if e.Kind == token.STRING {
+			value, err := strconv.Unquote(e.Value)
+			if err != nil {
+				return 0, err
+			}
+			size = len(value)
+		}
+	case *ast.Ident:
+		size = sizes[e.Name]
+	case *ast.ParenExpr:
+		return expressionSize(e.X, sizes, nodes, budget, depth+1)
+	case *ast.UnaryExpr:
+		return expressionSize(e.X, sizes, nodes, budget, depth+1)
+	case *ast.BinaryExpr:
+		left, err := expressionSize(e.X, sizes, nodes, budget, depth+1)
+		if err != nil {
+			return 0, err
+		}
+		right, err := expressionSize(e.Y, sizes, nodes, budget, depth+1)
+		if err != nil {
+			return 0, err
+		}
+		if e.Op == token.ADD {
+			size = left + right
+		}
+	case *ast.CallExpr:
+		for _, arg := range e.Args {
+			argSize, err := expressionSize(arg, sizes, nodes, budget, depth+1)
+			if err != nil {
+				return 0, err
+			}
+			if fn, ok := e.Fun.(*ast.Ident); ok && fn.Name == "string" {
+				size = argSize + 4 // An integer-to-string conversion needs at most four bytes.
+			}
+		}
+	}
+	*budget -= size
+	if *budget < 0 {
+		return 0, fmt.Errorf("expanded constants exceed the 1 MiB budget")
+	}
+	return size, nil
 }
 
 // Compile validates and generates formatted Go source for an untrusted flow.
@@ -224,13 +291,13 @@ func CompileWithOptions(source string, options Options) (string, error) {
 		}
 	}
 	var output strings.Builder
-	output.WriteString("package main\n\nimport \"fmt\"\n")
+	output.WriteString("package main\n\nimport \"fmt\"\nimport goFlowOS \"os\"\n")
 	for _, path := range p.Imports {
 		output.WriteString("import " + path + "\n")
 	}
 	output.WriteString(p.NativeGo)
 	output.WriteString("\nfunc main() {\n")
-	output.WriteString("if err := runFlow(); err != nil { panic(err) }\n}\n\nfunc runFlow() error {\n")
+	output.WriteString("if err := runFlow(); err != nil { fmt.Fprintln(goFlowOS.Stderr, err); goFlowOS.Exit(1) }\n}\n\nfunc runFlow() error {\n")
 	// Keep fmt used even in a flow consisting only of bindings.
 	output.WriteString("_ = fmt.Println\n")
 	output.WriteString(body(p, options.AllowGo, false))
@@ -270,7 +337,7 @@ func body(p *Program, native, checking bool) string {
 			if checking {
 				fmt.Fprintf(&out, "goFlowOutput(%s)\n", s.Expression)
 			} else {
-				fmt.Fprintf(&out, "fmt.Println(%s)\n", s.Expression)
+				fmt.Fprintf(&out, "if _, err := fmt.Println(%s); err != nil { return err }\n", s.Expression)
 			}
 		case "expect":
 			if checking {
