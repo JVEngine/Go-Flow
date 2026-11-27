@@ -1,0 +1,15 @@
+# import config
+packagefile bytes=/home/runner/.cache/go-build/8f/8f88da0266e39597652daba76d55ffba9f6cdfe7e56e0d2740c5ffd26aca89cb-d
+packagefile errors=/home/runner/.cache/go-build/56/56ae96eb07ddc6bf49c0371c2bf806a16aaf5ce315b1d2e58323c3c5cab9e845-d
+packagefile fmt=/home/runner/.cache/go-build/4d/4d07f34e34307dd2f3ccbd53a6ff5df1497d15fd9952f2548c460a2f055673d8-d
+packagefile internal/saferio=/home/runner/work/Go-Flow/Go-Flow/.ai-test-work/go-build1018674812/b153/_pkg_.a
+packagefile math=/home/runner/.cache/go-build/2d/2d39d5050a1b66dfb972cc04e104f9102545796884128d08e99f72ed9e5f8800-d
+packagefile math/big=/home/runner/.cache/go-build/fd/fd860bff8338825a4c81129e4109cfdaa07e7d2a25e53a2ecaab699d11780f7c-d
+packagefile reflect=/home/runner/.cache/go-build/69/6919381bbc0c5a6115e700b7cbaa7ab2c56795bacfeffe527437084f1799d80e-d
+packagefile runtime=/home/runner/.cache/go-build/be/bed50f430a127efe659d402f5d624c2ec5abab68581bc45912c94534f86bcbac-d
+packagefile slices=/home/runner/.cache/go-build/20/20cf020518f5b082c3f6a47fc843dfc937031a4a12c64f03f12fd076f213a0ad-d
+packagefile strconv=/home/runner/.cache/go-build/09/09fc5c2d49473938652e296bece2cc63f01af4ece3d1a0bf1dd5a9d5764e8d10-d
+packagefile strings=/home/runner/.cache/go-build/b7/b7c59d2f8939b52ed9324f839496404fea9b1a0b688ad4628e52dc70d6ccc236-d
+packagefile time=/home/runner/.cache/go-build/c3/c351d7a4daf1d50b1e8fdb6c92c1950a0ea2b0e754e5bfce380eabe84011f2ac-d
+packagefile unicode/utf16=/home/runner/.cache/go-build/4c/4c6e98b640fa98abcca2fe5834ade74d15688b908927e01368baa2f2f1981392-d
+packagefile unicode/utf8=/home/runner/.cache/go-build/f4/f4fb80c524743d0bcb11218002be8f0548e4f10cbdb774cd44e3e9c1d67a7775-d

@@ -1,0 +1,7 @@
+# import config
+packagefile crypto/internal/fips140/check=/home/runner/.cache/go-build/35/35464dff7f1e7df5f9594faecc2083679abfedd1a7d01012b0d9c496d0654f7a-d
+packagefile crypto/internal/fips140deps/byteorder=/home/runner/.cache/go-build/03/03c3ee97ca00b7f44cd84104087d14379bb7b13dfeb52c3f7dd7fae0876addde-d
+packagefile crypto/internal/fips140deps/cpu=/home/runner/.cache/go-build/ed/ed767057a2663973a35b956e7623fe3d849e0416df1d426ee638aa4c951b7831-d
+packagefile crypto/internal/impl=/home/runner/.cache/go-build/ef/ef75798a1bc0b08ceb87f2426d99ce9bf2ebe3388c32b754fbab975d1054833d-d
+packagefile errors=/home/runner/.cache/go-build/56/56ae96eb07ddc6bf49c0371c2bf806a16aaf5ce315b1d2e58323c3c5cab9e845-d
+packagefile math/bits=/home/runner/.cache/go-build/5a/5aee18e61b4bf8e7f3ffa331ce61e9dc70b03499ff3f9888fbb2b21f56362164-d
