@@ -1,0 +1,15 @@
+# This subset also runs unchanged in JFlow.
+define area with width and height
+  return width times height
+end
+
+let result be area(3, 4)
+if result is at least 10
+  say "Area:", result
+otherwise
+  say "Small area"
+end
+
+repeat 2 times
+  say "Ready"
+end

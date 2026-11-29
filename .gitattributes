@@ -1,1 +1,2 @@
 *.flow linguist-language=Go
+*.gflow linguist-language=Go

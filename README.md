@@ -5,11 +5,11 @@ small flow yourself, or ask an external or offline-local LLM to produce one.
 Generation never executes code: review and save the validated flow, then run it
 explicitly.
 
-This is an initial language implementation, not a general natural-language
-understanding system. The requested reference,
-[JVM-Flow's GFLOW.md](https://github.com/iTasks/JVM-Flow/blob/main/docs/GFLOW.md),
-and its parent repository returned 404 during implementation. Consequently,
-compatibility with that specification has **not** been established.
+The canonical source extension is `.gflow`. The readable-language milestone
+follows the `say`, `let`, `if`, `repeat`, `define`, and `ask` subset of the local
+JVM-Flow language reference, with Go-keyword aliases. It is not a full JFlow
+implementation: intents, lock files, concurrency, records, and package interop
+in the new language remain future work.
 
 ## Quick start
 
@@ -18,8 +18,8 @@ From the repository root:
 
 ```sh
 go install ./cmd/gflow
-gflow check examples/total.flow
-gflow run examples/total.flow
+gflow check examples/total.gflow
+gflow run examples/total.gflow
 ```
 
 The example prints:
@@ -39,7 +39,81 @@ say "Total:"
 say total
 ```
 
-## Language
+## Readable GFlow
+
+Readable programs use `.gflow` (or `.jflow` for shared reference examples).
+English sentences and Go-keyword aliases express the same operations; they
+are not embedded native Go source:
+
+```text
+func area(width, height)
+  return width * height
+end
+
+var result = area(3, 4)
+if result >= 10
+  say "Area:", result
+else
+  say "Small area"
+end
+
+for 2 times
+  say "Ready"
+end
+```
+
+The English equivalents are `define area with width and height`,
+`let result be area(3, 4)`, `otherwise`, and `repeat 2 times`.
+`ask "What is your name?" into name` reads text from stdin.
+See `examples/milestone.gflow`, `examples/keywords.gflow`, and
+`examples/input.gflow` for runnable programs.
+
+Use `-language gflow` to select the new language for stdin. `.flow` files and
+stdin without that flag retain the legacy pure language. `-language flow`
+selects the legacy compiler explicitly, independently of the extension.
+`-allow-go` explicitly selects the existing trusted native extension mode.
+
+| Construct | Supported spellings |
+| --- | --- |
+| Mutable binding | `let x be expression`, `var x = expression` |
+| Immutable binding | `const x be expression`, `const x = expression` |
+| Assignment | `set x to expression`, `x = expression`, `increase x by expression`, `decrease x by expression` |
+| Output | `say`, `print`, or `show`, followed by comma-separated expressions |
+| Input | `ask prompt into name` (always text) |
+| Decision | `if condition` ... `otherwise`/`else` ... `end`; `otherwise if`/`else if`; inline `if condition then sentence otherwise sentence` |
+| Counted loop | `repeat count times` or `for count times` ... `end` |
+| Conditional loop | `repeat while condition`, `while condition`, `repeat until condition`, or `for condition` ... `end` |
+| Loop control | `stop`/`break`, `skip`/`continue` |
+| Function | `define f with a and b` or `func f(a, b)` ... `end` |
+| Call and return | `f(a, b)`, `call f with a and b`; `return expression`/`give back expression` |
+| Assertion | `expect condition` or `assert condition` |
+
+Keywords are case-insensitive; names are case-sensitive. Arithmetic, comparison,
+and logical operators accept symbols and English phrases such as `times`, `plus`, `is at least`, and
+`is equal to`. Blocks end with `end`, not Go braces.
+Text supports interpolation such as `"Hello, {name}!"`; `\{` escapes a brace.
+Go builtin calls (`len` and scalar conversions) and bitwise operators remain
+available only through the legacy compiler, selected with `-language flow`.
+
+Bindings, parameters, and returns each have one inferred scalar type:
+`int64`, `float64`, `string`, or `bool`. Assignments cannot change a binding's
+type, and calls cannot specialize a function to multiple signatures.
+Functions may recurse but do not capture program bindings. Returning functions
+must return on every verified path. Blocks share their enclosing function's
+scope; declarations in a loop are not guaranteed initialized after the loop.
+
+Whole-number overflow fails rather than wrapping. Division returns `float64`,
+including exact integer quotients; exact quotients that cannot be represented
+without precision loss fail. This is a documented difference from JFlow's
+whole-number result for exact division.
+
+Compilation never executes the program. The new compiler bounds source to
+1 MiB, expressions to 4 KiB, nesting to 128, syntax nodes to 10,000, and type
+inference work to 8,000,000 steps. Generated programs also bound combined
+loop/function work to 1,000,000 steps, call depth to 512, and input/text
+concatenation to 1 MiB. These limits are not an operating-system sandbox.
+
+## Legacy pure language
 
 One statement per line. Blank lines and whole-line `#` or `//` comments are
 ignored. Indentation and repeated whitespace are tolerated; keywords are
@@ -87,8 +161,8 @@ saved, reviewed flow, not with the prompt.
 
 ## GitHub language recognition
 
-The repository's `.gitattributes` maps `*.flow` to GitHub's `Go` language
-(`*.flow linguist-language=Go`), so GitHub highlights flows with Go keywords.
+The repository's `.gitattributes` maps `*.gflow` and legacy `*.flow` to GitHub's
+`Go` language (`*.gflow linguist-language=Go`), so GitHub highlights flows with Go keywords.
 To use it in another repository, copy that line into its `.gitattributes`.
 Use `linguist-language=Go` rather than a custom name, because linguist only
 accepts languages it already knows. Highlighting updates after GitHub
@@ -96,7 +170,8 @@ re-indexes the repository.
 
 ## Default LLM and fallback
 
-`gflow generate` first uses the offline local model when `-local-model` is set.
+`gflow generate` uses an external provider when configured, otherwise the
+offline local model when `-local-model` is set.
 If no external LLM is configured and generation fails, it prints the options:
 use an external endpoint (`-endpoint`), an external LLM CLI (`-llm-cli`), or
 another local model (`-local-model` with `-local-cli`). The generated flow is
@@ -105,15 +180,18 @@ always checked with `flow.Compile` before it is returned.
 ## CLI
 
 ```sh
-gflow compile examples/total.flow                     # Go source on stdout
-gflow compile -o /tmp/total.go examples/total.flow     # new source file
-gflow build -o /tmp/total examples/total.flow          # standalone executable
-gflow run -timeout 30s examples/total.flow
+gflow compile examples/total.gflow                    # Go source on stdout
+gflow compile -o total.go examples/total.gflow         # new source file
+gflow build examples/total.gflow                      # examples/total or total.exe
+gflow build -o total-app examples/total.gflow          # explicit executable path
+gflow run -timeout 30s examples/total.gflow
 gflow help
 ```
 
 Flags go before the input filename. `-` reads a flow from stdin. Outputs must be
 new files: existing files (including source files) are never overwritten.
+`build` defaults to the source path without its extension (`.exe` on Windows);
+building from stdin requires `-o`.
 `check` builds the generated code without executing it, and `build` produces an
 executable without running it. `compile` only needs the library; `check`, `build`,
 and `run` require the Go toolchain. Temporary build files are removed.
@@ -125,6 +203,14 @@ local provider. External failures are reported rather than silently switching
 providers. All generated text must pass the pure-language compiler; native Go
 is never accepted by the generation command.
 
+Generation is enabled by default only for the explicit `generate` command.
+Use `gflow generate -ai=false` to disable it; this fails before reading a prompt
+or contacting a provider. `-ai=true` enables it. `check`, `compile`, `build`, and
+`run` never invoke AI, regardless of the flag. Generated programs remain in the
+legacy pure subset rather than using interactive input or the new control flow.
+When saving a `.gflow`/`.jflow` file or selecting `-language gflow`, generation
+also validates against the readable compiler before writing any output.
+
 ### External HTTP model
 
 Configure a complete OpenAI-compatible **chat-completions** endpoint and a
@@ -134,9 +220,9 @@ model. Credentials come from the environment, not command-line flags:
 export GFLOW_LLM_ENDPOINT=https://your-provider.example/v1/chat/completions
 export GFLOW_LLM_MODEL=your-model
 export GFLOW_API_KEY=your-key
-gflow generate -prompt "calculate the total for 3 items at 12 each, verify 36" -o total.flow
-gflow check total.flow
-gflow run total.flow
+gflow generate -prompt "calculate the total for 3 items at 12 each, verify 36" -o total.gflow
+gflow check total.gflow
+gflow run total.gflow
 ```
 
 Only explicitly configured endpoints receive prompts. Use HTTPS for remote
@@ -147,7 +233,7 @@ and provider error bodies are not echoed to avoid disclosing prompts or secrets.
 
 ```sh
 gflow generate -llm-cli /path/to/llm -llm-arg your-stdin-mode \
-  -prompt "say hello world" -o hello.flow
+  -prompt "say hello world" -o hello.gflow
 ```
 
 The configured executable receives instructions and the prompt on stdin and
@@ -163,7 +249,7 @@ runtime and an instruction-tuned GGUF model suitable for your device, then:
 ```sh
 export GFLOW_LOCAL_CLI=/path/to/llama-cli
 export GFLOW_LOCAL_MODEL=/path/to/instruct-model.gguf
-gflow generate -prompt "calcualte six times seven and check it is 42" -o answer.flow
+gflow generate -prompt "calcualte six times seven and check it is 42" -o answer.gflow
 ```
 
 With no external provider linked, Go-Flow's local adapter runs the installed
@@ -197,8 +283,8 @@ say message
 ```
 
 ```sh
-gflow check -allow-go examples/native.flow
-gflow run -allow-go examples/native.flow
+gflow check -allow-go examples/native.gflow
+gflow run -allow-go examples/native.gflow
 ```
 
 This escape hatch permits Go libraries, application logic, goroutines, and
@@ -221,14 +307,15 @@ Go supports the target. Cross-compile a generated program using the usual Go
 toolchain:
 
 ```sh
-gflow compile -o /tmp/total.go examples/total.flow
+gflow compile -o /tmp/total.go examples/total.gflow
 GOOS=linux GOARCH=arm64 go build -o /tmp/total-arm64 /tmp/total.go
 GOOS=js GOARCH=wasm go build -o /tmp/total.wasm /tmp/total.go
 ```
 
 Browser execution uses Go's matching `wasm_exec.js` runtime and a host page.
-The `flow` package is platform-independent and exposes `Parse`, `Compile`, and
-`CompileWithOptions` for embedding in a Go service, WASM host, or mobile wrapper:
+The `flow` package is platform-independent and exposes `CompileGFlow` for the
+readable language, and `Parse`, `Compile`, and `CompileWithOptions` for the
+legacy language, for embedding in a Go service, WASM host, or mobile wrapper:
 
 ```go
 source, err := flow.Compile(`say "Hello from Go-Flow"`)
@@ -248,6 +335,9 @@ go test ./ai
 go test ./cmd/gflow
 go test ./...
 go vet ./...
+go build ./...
+go test ./flow -run '^TestGFlowReadableProgram$' -count=1
+go test ./cmd/gflow -run '^TestGFlowLanguageSelection$/^program\.gflow$' -count=1
 ```
 
 Tests cover syntax/type rejection, stable generation, provider isolation,

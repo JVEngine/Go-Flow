@@ -3,10 +3,14 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -114,5 +118,107 @@ func TestGenerateFallbackOptions(t *testing.T) {
 	err := command(context.Background(), []string{"generate", "-prompt", "make a total"}, strings.NewReader(""), &stdout, &stderr)
 	if err == nil || !strings.Contains(err.Error(), "-endpoint") || !strings.Contains(err.Error(), "-llm-cli") {
 		t.Fatal("generate without an LLM must list external and other-LLM options", err)
+	}
+}
+
+func TestGenerationDisabled(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	err := command(context.Background(), []string{"generate", "-ai=false"}, nil, &stdout, &stderr)
+	if err == nil || !strings.Contains(err.Error(), "AI generation is disabled") || stdout.Len() != 0 {
+		t.Fatal(stdout.String(), stderr.String(), err)
+	}
+}
+
+func TestGFlowLanguageSelection(t *testing.T) {
+	source := "var answer = 42\nif answer == 42\nsay answer\nelse\nsay 0\nend"
+	for _, input := range []string{"program.gflow", "program.jflow", "-"} {
+		t.Run(input, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			args := []string{"run"}
+			path := input
+			if input == "-" {
+				args = append(args, "-language", "gflow")
+			} else {
+				path = filepath.Join(t.TempDir(), input)
+				if err := os.WriteFile(path, []byte(source), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			args = append(args, path)
+			if err := command(context.Background(), args, strings.NewReader(source), &stdout, &stderr); err != nil {
+				t.Fatal(stderr.String(), err)
+			}
+			if stdout.String() != "42\n" {
+				t.Fatalf("got %q", stdout.String())
+			}
+		})
+	}
+}
+
+func TestGFlowBuildDefaultOutput(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "program.gflow")
+	if err := os.WriteFile(path, []byte("say 42"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	args := []string{"build", path}
+	if err := command(context.Background(), args, nil, &stdout, &stderr); err != nil {
+		t.Fatal(stderr.String(), err)
+	}
+	output := strings.TrimSuffix(path, ".gflow")
+	if runtime.GOOS == "windows" {
+		output += ".exe"
+	}
+	if info, err := os.Stat(output); err != nil || info.Size() == 0 {
+		t.Fatal(info, err)
+	}
+	if err := command(context.Background(), args, nil, &stdout, &stderr); err == nil {
+		t.Fatal("overwrote default build output")
+	}
+}
+
+func TestGenerateCanonicalValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name, source string
+		valid        bool
+	}{
+		{"compatible", "say 42", true},
+		{"legacy only", "say uint64(18446744073709551615)", false},
+		{"native", "use \"os\"\nsay 42", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []any{map[string]any{
+						"message": map[string]string{"content": tc.source},
+					}},
+				})
+			}))
+			defer server.Close()
+			path := filepath.Join(t.TempDir(), "generated.gflow")
+			var stdout, stderr bytes.Buffer
+			args := []string{"generate", "-endpoint", server.URL, "-model", "test",
+				"-prompt", "test request", "-o", path}
+			err := command(context.Background(), args, nil, &stdout, &stderr)
+			if !tc.valid {
+				if err == nil {
+					t.Fatal("accepted incompatible or native generated source")
+				}
+				if _, statErr := os.Stat(path); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatal("wrote rejected source", statErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := command(context.Background(), []string{"run", path}, nil, &stdout, &stderr); err != nil {
+				t.Fatal(stderr.String(), err)
+			}
+			if stdout.String() != "42\n" {
+				t.Fatal(stdout.String())
+			}
+		})
 	}
 }

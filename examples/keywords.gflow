@@ -1,0 +1,14 @@
+func area(width, height)
+  return width * height
+end
+
+var result = area(3, 4)
+if result >= 10
+  say "Area:", result
+else
+  say "Small area"
+end
+
+for 2 times
+  say "Ready"
+end

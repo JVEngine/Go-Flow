@@ -1,0 +1,381 @@
+package flow
+
+import (
+	"fmt"
+	"go/ast"
+	"go/format"
+	"go/importer"
+	"go/parser"
+	"go/token"
+	"go/types"
+	"strconv"
+	"strings"
+	"sync"
+)
+
+// CompileGFlow compiles the readable .gflow milestone to standalone, typed Go.
+// It supports scalar values, mutable let/var and immutable const bindings,
+// say, ask, if, counted/conditional repeat, functions, and loop control.
+// Go keywords are sentence aliases, never native Go. Compilation checks syntax,
+// definite initialization and types without executing the program.
+//
+// Bindings and function signatures have one inferred scalar type. Functions
+// accept parameters but do not capture program bindings. Whole arithmetic is
+// checked int64; division has float64 results, including exact quotients.
+// Exact whole quotients that lose precision in float64 fail rather than round.
+// Lists, records, intents, interop and concurrency are not supported.
+// Compile and Parse retain their separate, legacy pure-language semantics.
+func CompileGFlow(source string) (string, error) {
+	tokens, err := gfLex(source)
+	if err != nil {
+		return "", err
+	}
+	p := &gfParser{tokens: tokens}
+	body, err := p.block(true)
+	if err != nil {
+		return "", err
+	}
+	statements := 0
+	for _, s := range body {
+		if s.kind != "flow" {
+			statements++
+		}
+	}
+	if statements == 0 {
+		return "", fmt.Errorf("gflow must contain at least one statement")
+	}
+	checked, err := gfCheck(body)
+	if err != nil {
+		return "", err
+	}
+	g := &gfGenerator{}
+	g.out.WriteString(gfRuntimeSource)
+	for _, f := range checked.ordered {
+		fmt.Fprintf(&g.out, "\nfunc %s(gfState *gfRuntime", f.goName)
+		for _, b := range f.params {
+			fmt.Fprintf(&g.out, ", %s %s", b.goName, gfTypeName(b.typ))
+		}
+		g.out.WriteString(")")
+		if f.returns {
+			g.out.WriteString(" " + gfTypeName(f.result))
+		}
+		g.out.WriteString(" {\ngfState.enter(" + strconv.Itoa(f.result.line) + ")\ndefer gfState.leave()\n")
+		g.declarations(f.scope, len(f.params))
+		g.statements(f.body)
+		// The verifier proves all returning paths. Go still requires a final
+		// terminator when a return lies inside a syntactically conditional loop.
+		if f.returns {
+			fmt.Fprintf(&g.out, "gfAbort(%d, \"function ended without a value\")\nreturn %s\n", f.result.line, gfZero(f.result))
+		}
+		g.out.WriteString("}\n")
+	}
+	g.out.WriteString("\nfunc runFlow() (gfErr error) {\n")
+	g.out.WriteString("defer func() { if v := recover(); v != nil { if e, ok := v.(error); ok { gfErr = e } else { gfErr = fmt.Errorf(\"runtime error: %v\", v) } } }()\n")
+	g.out.WriteString("gfState := &gfRuntime{input: bufio.NewReader(os.Stdin)}\n_ = gfState\n")
+	g.declarations(checked.main, 0)
+	g.statements(body)
+	g.out.WriteString("return nil\n}\n")
+	result, err := format.Source([]byte(g.out.String()))
+	if err != nil {
+		return "", fmt.Errorf("invalid generated gflow Go: %w", err)
+	}
+	files := token.NewFileSet()
+	file, err := parser.ParseFile(files, "gflow.go", result, 0)
+	if err != nil {
+		return "", fmt.Errorf("invalid generated gflow Go: %w", err)
+	}
+	gfImportMu.Lock()
+	config := types.Config{Importer: gfImports, Sizes: types.SizesFor("gc", "386")}
+	_, err = config.Check("gflow", files, []*ast.File{file}, nil)
+	gfImportMu.Unlock()
+	if err != nil {
+		return "", fmt.Errorf("invalid generated gflow types: %w", err)
+	}
+	return string(result), nil
+}
+
+var gfImportMu sync.Mutex
+var gfImports = importer.Default()
+
+type gfGenerator struct {
+	out  strings.Builder
+	next int
+}
+
+func gfTypeName(t *gfType) string {
+	switch t.mask {
+	case gfInt:
+		return "int64"
+	case gfFloat:
+		return "float64"
+	case gfText:
+		return "string"
+	case gfBool:
+		return "bool"
+	}
+	return ""
+}
+func gfZero(t *gfType) string {
+	switch t.mask {
+	case gfText:
+		return `""`
+	case gfBool:
+		return "false"
+	}
+	return "0"
+}
+func (g *gfGenerator) declarations(scope *gfScope, skip int) {
+	for _, b := range scope.bindings[skip:] {
+		fmt.Fprintf(&g.out, "var %s %s\n_ = %s\n", b.goName, gfTypeName(b.typ), b.goName)
+	}
+	for _, b := range scope.bindings[:skip] {
+		fmt.Fprintf(&g.out, "_ = %s\n", b.goName)
+	}
+}
+func (g *gfGenerator) statements(body []*gfStmt) {
+	for _, s := range body {
+		line := strconv.Itoa(s.line)
+		switch s.kind {
+		case "flow", "define":
+		case "let", "var", "const", "set", "increase", "decrease":
+			fmt.Fprintf(&g.out, "%s = %s\n", s.binding.goName, g.expression(s.exprs[0]))
+		case "say":
+			var args []string
+			for _, e := range s.exprs {
+				args = append(args, g.expression(e))
+			}
+			fmt.Fprintf(&g.out, "gfSay(%s, %s)\n", line, strings.Join(args, ", "))
+		case "ask":
+			fmt.Fprintf(&g.out, "%s = gfState.ask(%s, gfTextJoin(%s, %s))\n", s.binding.goName, line, line, g.expression(s.exprs[0]))
+		case "expect":
+			fmt.Fprintf(&g.out, "if !(%s) { gfAbort(%s, \"expectation failed\") }\n", g.expression(s.exprs[0]), line)
+		case "call":
+			g.out.WriteString(g.expression(s.exprs[0]) + "\n")
+		case "return":
+			g.out.WriteString("return " + g.expression(s.exprs[0]) + "\n")
+		case "stop":
+			g.out.WriteString("break\n")
+		case "skip":
+			g.out.WriteString("continue\n")
+		case "if":
+			fmt.Fprintf(&g.out, "if %s {\n", g.expression(s.exprs[0]))
+			g.statements(s.body)
+			if len(s.other) > 0 {
+				g.out.WriteString("} else {\n")
+				g.statements(s.other)
+			}
+			g.out.WriteString("}\n")
+		case "repeat":
+			if s.name == "count" || s.name == "auto" && s.exprs[0].typ.mask == gfInt {
+				id := g.next
+				g.next++
+				fmt.Fprintf(&g.out, "for gfN%d, gfI%d := gfCount(%s, %s), int64(0); gfI%d < gfN%d; gfI%d++ {\n",
+					id, id, line, g.expression(s.exprs[0]), id, id, id)
+			} else {
+				cond := g.expression(s.exprs[0])
+				if s.name == "until" {
+					cond = "!(" + cond + ")"
+				}
+				fmt.Fprintf(&g.out, "for %s {\n", cond)
+			}
+			fmt.Fprintf(&g.out, "gfState.step(%s)\n", line)
+			g.statements(s.body)
+			g.out.WriteString("}\n")
+		}
+	}
+}
+func (g *gfGenerator) expression(e *gfExpr) string {
+	line := strconv.Itoa(e.line)
+	args := make([]string, len(e.args))
+	for i, a := range e.args {
+		args[i] = g.expression(a)
+	}
+	switch e.op {
+	case "number":
+		return gfTypeName(e.typ) + "(" + e.value + ")"
+	case "text":
+		return strconv.Quote(e.value)
+	case "bool":
+		return e.value
+	case "name":
+		return e.binding.goName
+	case "call":
+		return e.function.goName + "(gfState" + gfArgumentSuffix(args) + ")"
+	case "interpolate":
+		return "gfTextJoin(" + line + gfArgumentSuffix(args) + ")"
+	case "join":
+		return "gfTextJoin(" + line + gfArgumentSuffix(args) + ")"
+	case "unary!":
+		return "(!" + args[0] + ")"
+	case "unary+":
+		return args[0]
+	case "unary-":
+		if e.typ.mask == gfInt {
+			return "gfNeg(" + line + ", " + args[0] + ")"
+		}
+		return "gfFinite(" + line + ", -" + args[0] + ")"
+	case "even":
+		return "(" + args[0] + " % int64(2) == 0)"
+	case "odd":
+		return "(" + args[0] + " % int64(2) != 0)"
+	case "empty":
+		return "(" + args[0] + ` == "")`
+	case "&&", "||":
+		return "(" + args[0] + " " + e.op + " " + args[1] + ")"
+	case "+", "-", "*", "/", "%":
+		if e.typ.mask == gfText {
+			return "gfTextJoin(" + line + gfArgumentSuffix(args) + ")"
+		}
+		if e.typ.mask == gfInt {
+			name := map[string]string{"+": "gfAdd", "-": "gfSub", "*": "gfMul", "%": "gfMod"}[e.op]
+			return name + "(" + line + gfArgumentSuffix(args) + ")"
+		}
+		if e.op == "/" && e.args[0].typ.mask == gfInt && e.args[1].typ.mask == gfInt {
+			return "gfWholeDiv(" + line + gfArgumentSuffix(args) + ")"
+		}
+		for i, a := range e.args {
+			if a.typ.mask == gfInt {
+				args[i] = "float64(" + args[i] + ")"
+			}
+		}
+		if e.op == "/" {
+			return "gfDiv(" + line + gfArgumentSuffix(args) + ")"
+		}
+		if e.op == "%" {
+			return "gfFloatMod(" + line + gfArgumentSuffix(args) + ")"
+		}
+		return "gfFinite(" + line + ", (" + args[0] + " " + e.op + " " + args[1] + "))"
+	case "==", "!=", "<", ">", "<=", ">=":
+		if e.args[0].typ.mask&gfNumeric != 0 && e.args[1].typ.mask&gfNumeric != 0 && e.args[0].typ.mask != e.args[1].typ.mask {
+			for i, a := range e.args {
+				if a.typ.mask == gfInt {
+					args[i] = "float64(" + args[i] + ")"
+				}
+			}
+		}
+		return "(" + args[0] + " " + e.op + " " + args[1] + ")"
+	}
+	return ""
+}
+func gfArgumentSuffix(args []string) string {
+	if len(args) == 0 {
+		return ""
+	}
+	return ", " + strings.Join(args, ", ")
+}
+
+const gfRuntimeSource = `package main
+
+import (
+	"bufio"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"strings"
+)
+
+func main() {
+	if err := runFlow(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+type gfRuntimeError struct { line int; message string }
+func (e gfRuntimeError) Error() string { return fmt.Sprintf("line %d: %s", e.line, e.message) }
+func gfAbort(line int, message string) { panic(gfRuntimeError{line, message}) }
+
+type gfRuntime struct { input *bufio.Reader; steps, depth int }
+func (s *gfRuntime) enter(line int) {
+	s.depth++
+	if s.depth > 512 { gfAbort(line, "function recursion exceeds the 512 call limit") }
+	s.step(line)
+}
+func (s *gfRuntime) leave() { s.depth-- }
+func (s *gfRuntime) step(line int) {
+	s.steps++
+	if s.steps > 1000000 { gfAbort(line, "execution exceeds the 1000000 loop/call step limit") }
+}
+func (s *gfRuntime) ask(line int, prompt string) string {
+	if _, err := fmt.Fprint(os.Stdout, prompt, " "); err != nil { gfAbort(line, "write prompt: "+err.Error()) }
+	var value strings.Builder
+	for {
+		part, err := s.input.ReadSlice('\n')
+		if value.Len()+len(part) > 1<<20 { gfAbort(line, "input exceeds the 1 MiB text limit") }
+		value.Write(part)
+		if err == bufio.ErrBufferFull { continue }
+		if err != nil && (err != io.EOF || value.Len() == 0) { gfAbort(line, "read input: "+err.Error()) }
+		break
+	}
+	return strings.TrimSuffix(strings.TrimSuffix(value.String(), "\n"), "\r")
+}
+func gfSay(line int, values ...any) {
+	if _, err := fmt.Fprintln(os.Stdout, values...); err != nil { gfAbort(line, "write output: "+err.Error()) }
+}
+func gfTextJoin(line int, values ...any) string {
+	var out strings.Builder
+	for _, value := range values {
+		part := fmt.Sprint(value)
+		if out.Len()+len(part) > 1<<20 { gfAbort(line, "text exceeds the 1 MiB limit") }
+		out.WriteString(part)
+	}
+	return out.String()
+}
+func gfCount(line int, n int64) int64 {
+	if n < 0 { gfAbort(line, "repeat count cannot be negative") }
+	return n
+}
+func gfAdd(line int, a, b int64) int64 {
+	if b > 0 && a > math.MaxInt64-b || b < 0 && a < math.MinInt64-b { gfAbort(line, "whole-number overflow") }
+	return a+b
+}
+func gfSub(line int, a, b int64) int64 {
+	if b > 0 && a < math.MinInt64+b || b < 0 && a > math.MaxInt64+b { gfAbort(line, "whole-number overflow") }
+	return a-b
+}
+func gfMul(line int, a, b int64) int64 {
+	if a != 0 && b != 0 {
+		if a == math.MinInt64 && b == -1 || b == math.MinInt64 && a == -1 { gfAbort(line, "whole-number overflow") }
+		value := a*b
+		if value/b != a { gfAbort(line, "whole-number overflow") }
+		return value
+	}
+	return 0
+}
+func gfNeg(line int, a int64) int64 {
+	if a == math.MinInt64 { gfAbort(line, "whole-number overflow") }
+	return -a
+}
+func gfMod(line int, a, b int64) int64 {
+	if b == 0 { gfAbort(line, "division by zero") }
+	r := a%b
+	if r != 0 && (r < 0) != (b < 0) { r += b }
+	return r
+}
+func gfFinite(line int, n float64) float64 {
+	if math.IsNaN(n) || math.IsInf(n, 0) { gfAbort(line, "decimal arithmetic is outside the float64 range") }
+	return n
+}
+func gfDiv(line int, a, b float64) float64 {
+	if b == 0 { gfAbort(line, "division by zero") }
+	return gfFinite(line, a/b)
+}
+func gfWholeDiv(line int, a, b int64) float64 {
+	if b == 0 { gfAbort(line, "division by zero") }
+	if a == math.MinInt64 && b == -1 { gfAbort(line, "whole-number overflow") }
+	if a%b == 0 {
+		q := a/b
+		n := float64(q)
+		if n >= 9223372036854775808.0 || int64(n) != q {
+			gfAbort(line, "exact whole quotient cannot be represented as float64 in this milestone")
+		}
+		return n
+	}
+	return gfFinite(line, float64(a)/float64(b))
+}
+func gfFloatMod(line int, a, b float64) float64 {
+	if b == 0 { gfAbort(line, "division by zero") }
+	return gfFinite(line, math.Mod(a,b))
+}
+`

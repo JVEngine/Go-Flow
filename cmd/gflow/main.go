@@ -22,16 +22,18 @@ const usage = `Usage: gflow <check|compile|build|run|generate> [flags] [file]
 
 check     Validate a flow and type-check generated Go without running it.
 compile   Write generated Go to stdout, or to a new file with -o.
-build     Build a standalone executable (-o is required).
+build     Build a standalone executable (defaults to the source basename).
 run       Validate, build, and explicitly execute a flow.
 generate  Translate a prompt to a validated flow; never execute it.
 
 Common flags (before the file):
+  -language auto Select gflow or legacy flow (stdin defaults to flow).
   -allow-go       Permit trusted native Go (not sandboxed).
   -o path        Write to a new file, never overwrite existing files.
   -timeout 2m    Bound compilation, execution, or generation.
 
 Generation flags:
+  -ai bool           Enable generation (default true; -ai=false disables it).
   -prompt text       Intent to translate (otherwise read stdin).
   -endpoint URL      OpenAI-compatible chat-completions endpoint.
   -model name        External model name.
@@ -75,6 +77,8 @@ func command(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	flags := flag.NewFlagSet(action, flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	allowGo := flags.Bool("allow-go", false, "permit trusted native Go")
+	language := flags.String("language", "auto", "source language: auto, gflow, or flow")
+	enableAI := flags.Bool("ai", true, "enable AI generation")
 	output := flags.String("o", "", "new output file")
 	timeout := flags.Duration("timeout", 2*time.Minute, "operation timeout")
 	prompt := flags.String("prompt", "", "intent to translate")
@@ -94,9 +98,15 @@ func command(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	if *timeout <= 0 {
 		return errors.New("timeout must be positive")
 	}
+	if *language != "auto" && *language != "flow" && *language != "gflow" {
+		return errors.New("language must be auto, gflow, or flow")
+	}
 	ctx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
 	if action == "generate" {
+		if !*enableAI {
+			return errors.New("AI generation is disabled (-ai=false)")
+		}
 		if flags.NArg() != 0 || *allowGo {
 			return errors.New("generate takes no file argument and never permits native Go")
 		}
@@ -121,6 +131,10 @@ func command(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		}
 		generator := ai.Generator{Validate: func(source string) error {
 			_, err := flow.Compile(source)
+			if err == nil && (*language == "gflow" || (*language == "auto" &&
+				(filepath.Ext(*output) == ".gflow" || filepath.Ext(*output) == ".jflow"))) {
+				_, err = flow.CompileGFlow(source)
+			}
 			return err
 		}}
 		if *endpoint != "" {
@@ -145,15 +159,25 @@ func command(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		return writeOutput(*output, source+"\n", stdout)
 	}
 	if flags.NArg() != 1 {
-		return errors.New("provide exactly one .flow file, or - for stdin")
+		return errors.New("provide exactly one .gflow file, or - for stdin")
 	}
 	if (action == "check" || action == "run") && *output != "" {
 		return errors.New("-o is only supported by compile, build, and generate")
 	}
-	if action == "build" && *output == "" {
-		return errors.New("build requires -o for the executable")
-	}
 	input := flags.Arg(0)
+	if action == "build" && *output == "" {
+		if input == "-" {
+			return errors.New("build from stdin requires -o for the executable")
+		}
+		ext := filepath.Ext(input)
+		if ext != ".gflow" && ext != ".jflow" && ext != ".flow" {
+			return errors.New("build requires -o when the source has no recognized flow extension")
+		}
+		*output = strings.TrimSuffix(input, ext)
+		if runtime.GOOS == "windows" {
+			*output += ".exe"
+		}
+	}
 	var reader io.Reader = stdin
 	if input != "-" {
 		file, err := openInput(ctx, input)
@@ -167,7 +191,19 @@ func command(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	if err != nil {
 		return err
 	}
-	generated, err := flow.CompileWithOptions(source, flow.Options{AllowGo: *allowGo})
+	selectedLanguage := *language
+	if selectedLanguage == "auto" {
+		selectedLanguage = "flow"
+		if filepath.Ext(input) == ".gflow" || filepath.Ext(input) == ".jflow" {
+			selectedLanguage = "gflow"
+		}
+	}
+	var generated string
+	if selectedLanguage == "gflow" && !*allowGo {
+		generated, err = flow.CompileGFlow(source)
+	} else {
+		generated, err = flow.CompileWithOptions(source, flow.Options{AllowGo: *allowGo})
+	}
 	if err != nil {
 		return err
 	}
