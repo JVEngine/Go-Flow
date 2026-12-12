@@ -24,6 +24,25 @@ func TestCompileCommand(t *testing.T) {
 	}
 }
 
+func TestCompileLibrary(t *testing.T) {
+	source := "export define Greet(name: text) returns text\nreturn name\nend"
+	var stdout, stderr bytes.Buffer
+	err := command(context.Background(), []string{"compile", "-language", "gflow", "-package", "greeting", "-"}, strings.NewReader(source), &stdout, &stderr)
+	if err != nil || !strings.Contains(stdout.String(), "package greeting") || !strings.Contains(stdout.String(), "func Greet(") {
+		t.Fatal(stdout.String(), stderr.String(), err)
+	}
+	for _, args := range [][]string{
+		{"compile", "-package", "greeting", "-"},
+		{"compile", "-language", "gflow", "-package", "greeting", "-allow-go", "-"},
+		{"check", "-package", "greeting", "-"},
+		{"generate", "-package", "greeting"},
+	} {
+		if err := command(context.Background(), args, strings.NewReader(source), &stdout, &stderr); err == nil {
+			t.Errorf("accepted %v", args)
+		}
+	}
+}
+
 func TestCommandErrors(t *testing.T) {
 	for _, args := range [][]string{
 		{"invalid"}, {"compile"}, {"compile", "-", "-"},

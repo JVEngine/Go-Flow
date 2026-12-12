@@ -28,6 +28,7 @@ generate  Translate a prompt to a validated flow; never execute it.
 
 Common flags (before the file):
   -language auto Select gflow or legacy flow (stdin defaults to flow).
+  -package name  Compile readable GFlow to an importable Go package.
   -allow-go       Permit trusted native Go (not sandboxed).
   -o path        Write to a new file, never overwrite existing files.
   -timeout 2m    Bound compilation, execution, or generation.
@@ -78,6 +79,7 @@ func command(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	flags.SetOutput(stderr)
 	allowGo := flags.Bool("allow-go", false, "permit trusted native Go")
 	language := flags.String("language", "auto", "source language: auto, gflow, or flow")
+	packageName := flags.String("package", "", "compile readable GFlow to a named Go package")
 	enableAI := flags.Bool("ai", true, "enable AI generation")
 	output := flags.String("o", "", "new output file")
 	timeout := flags.Duration("timeout", 2*time.Minute, "operation timeout")
@@ -100,6 +102,9 @@ func command(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	}
 	if *language != "auto" && *language != "flow" && *language != "gflow" {
 		return errors.New("language must be auto, gflow, or flow")
+	}
+	if *packageName != "" && (action != "compile" || *allowGo) {
+		return errors.New("-package requires compile without -allow-go")
 	}
 	ctx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
@@ -199,7 +204,12 @@ func command(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		}
 	}
 	var generated string
-	if selectedLanguage == "gflow" && !*allowGo {
+	if *packageName != "" {
+		if selectedLanguage != "gflow" {
+			return errors.New("-package requires the readable gflow language")
+		}
+		generated, err = flow.CompileGFlowLibrary(source, *packageName)
+	} else if selectedLanguage == "gflow" && !*allowGo {
 		generated, err = flow.CompileGFlow(source)
 	} else {
 		generated, err = flow.CompileWithOptions(source, flow.Options{AllowGo: *allowGo})

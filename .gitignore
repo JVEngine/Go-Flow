@@ -36,3 +36,4 @@ go.work.sum
 # Local build and test artifacts
 /bin/
 /.ai-test-work/
+/examples/library/greeting/greeting.go

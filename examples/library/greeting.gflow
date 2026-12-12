@@ -1,0 +1,13 @@
+flow "Go host bindings"
+
+host Upper(value: text) returns text
+host AddTax(amount: decimal) returns decimal
+
+export define Greet(name: text) returns text
+  return "Hello, " joined with Upper(name)
+end
+
+export define Total(amount: decimal) returns decimal
+  expect amount >= 0
+  return AddTax(amount)
+end

@@ -53,6 +53,9 @@ README.md contains the language reference, CLI usage, and provider configuration
   in `gflow_parse.go`, `gflow_check.go`, and `gflow.go`. It verifies the complete
   formatted Go program without executing it; the generated runtime propagates
   failures through calls and recovers them into errors.
+  `CompileGFlowLibrary` separately emits an importable package with typed
+  exports and explicit host bindings; library mode disallows direct `say`/`ask`
+  and top-level executable statements.
 - `cmd/gflow` owns file I/O, flags, timeouts, and subprocesses. `compile` emits
   source; `check`, `build`, and `run` compile it with the Go toolchain in an
   OS temporary directory. Only `run` executes the resulting program.
@@ -60,6 +63,10 @@ README.md contains the language reference, CLI usage, and provider configuration
   `flow.Compile`, then returns or saves the validated flow, never executing it.
   Canonical `.gflow`/`.jflow` outputs additionally pass `CompileGFlow` so that
   saved generation is accepted by the compiler selected for that extension.
+- Package boundaries: keep language parsing/checking/generation in `flow`, HTTP/
+  CLI/local-model adaptation in `ai`, and user-facing I/O and process control in
+  `cmd/gflow`. The packages use only the Go standard library; do not add third-party
+  dependencies to solve a library problem already expressible in that boundary.
 - `ai` adapts explicitly configured HTTP chat-completions endpoints, external
   CLI executables, and installed local llama.cpp/GGUF models behind `Provider`.
   `Generator` selects the external provider when configured, otherwise local;
@@ -75,7 +82,7 @@ README.md contains the language reference, CLI usage, and provider configuration
   `func`/`define`, `else`/`otherwise`, and `for`/`repeat`. Canonical examples
   include both English and Go-keyword spellings. Do not claim full JFlow or
   full Go syntax compatibility; intent resolution, lock files, concurrency,
-  records, and new-language package interop are not implemented.
+  records, and general new-language package imports are not implemented.
 - Readable bindings and signatures have one inferred scalar type (`int64`,
   `float64`, `string`, `bool`). `let`/`var` are mutable, `const` is immutable;
   assignments cannot change types. Recursive functions are supported, but
@@ -128,3 +135,36 @@ README.md contains the language reference, CLI usage, and provider configuration
   readers/writers and exercise real Go builds. AI tests use fake providers,
   `httptest`, and the test executable itself as a portable subprocess through
   `helperCLI`/`TestCLIHelper`; no API credentials or downloaded model is needed.
+- When changing a language construct or expression rule, inspect and keep aligned
+  `flow/gflow_parse.go`, `flow/gflow_check.go`, `flow/gflow.go`, and their
+  readable tests for GFlow. For legacy pure syntax/type generation, inspect
+  `flow/flow.go`, `flow/flow_test.go`, `ai.SystemInstruction`, and README examples
+  together. CLI language selection, output policy, timeouts, and native-Go
+  handling belong in `cmd/gflow/main.go` and `cmd/gflow/main_test.go`.
+
+## AI tool integration
+
+- Treat this file as the repository-specific source of truth for GitHub Copilot.
+  Keep it concise enough for automatic prompt context; add durable conventions
+  here, not session-specific tasks or credentials.
+- When adding a shared instruction file for another AI tool, link or mirror only
+  this repository's verified architecture and command rules. Tool-specific files
+  should add tool behavior, not duplicate or contradict language semantics:
+  `AGENTS.md` for Codex/Jules/OpenCode, `CLAUDE.md` for Claude Code,
+  `.cursor/rules/` for Cursor, `.windsurfrules` for Windsurf,
+  `CONVENTIONS.md` or `AIDER_CONVENTIONS.md` for Aider, and
+  `.clinerules` or `.cline_rules/` for Cline.
+- If instructions are duplicated across tools, preserve one canonical copy in
+  `.github/copilot-instructions.md` and review cross-tool copies whenever CLI,
+  compiler, resource-limit, or provider behavior changes.
+- MCP servers are optional integrations, not repository dependencies. Expose only
+  read/review tools needed for a workflow, avoid granting file mutation or
+  credential access unless the task requires it, and never place API keys or
+  provider response data in instruction files. This standard-library Go CLI does
+  not require a browser or database MCP server for normal development.
+- The GitHub MCP project configuration is shared through `.vscode/mcp.json`,
+  `.cursor/mcp.json`, `.mcp.json`, and `.codex/config.toml`. These files point to
+  the hosted GitHub server and contain no credentials. Codex reads
+  `GITHUB_PAT_TOKEN` from the environment. Cursor and clients that require a PAT
+  may need equivalent host-specific authentication after opening the project;
+  configure it in user settings or environment variables, not in committed files.

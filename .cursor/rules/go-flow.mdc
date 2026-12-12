@@ -1,0 +1,36 @@
+---
+description: Go-Flow repository architecture and validation conventions
+globs:
+alwaysApply: true
+---
+
+Read `.github/copilot-instructions.md` and `README.md` before changing compiler
+or CLI behavior.
+
+## Commands
+
+- `go build ./...`
+- `go test ./...`
+- `go vet ./...`
+- Package tests: `go test ./flow`, `go test ./ai`, or `go test ./cmd/gflow`
+- Single tests: use an anchored `-run` expression and `-count=1`.
+
+## Architecture
+
+- `flow` owns legacy parsing/compilation and readable GFlow parsing, checking,
+  and generation.
+- `ai` owns provider adaptation and model generation only.
+- `cmd/gflow` owns flags, file I/O, cancellation, temporary builds, and process
+  execution.
+
+## Conventions
+
+- Preserve separate legacy `Compile`/`CompileWithOptions` and readable
+  `CompileGFlow` paths.
+- `.gflow` and `.jflow` use GFlow automatically; `.flow` and stdin remain legacy
+  unless `-language gflow` is selected.
+- Native Go and quoted imports require explicit opt-in.
+- Keep GFlow parser/checker/generator changes synchronized with tests.
+- Keep legacy syntax changes synchronized with `ai.SystemInstruction`, README
+  examples, `flow/flow.go`, and tests.
+- Output files are never overwritten.

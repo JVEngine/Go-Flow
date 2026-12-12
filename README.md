@@ -314,18 +314,109 @@ GOOS=js GOARCH=wasm go build -o /tmp/total.wasm /tmp/total.go
 
 Browser execution uses Go's matching `wasm_exec.js` runtime and a host page.
 The `flow` package is platform-independent and exposes `CompileGFlow` for the
-readable language, and `Parse`, `Compile`, and `CompileWithOptions` for the
-legacy language, for embedding in a Go service, WASM host, or mobile wrapper:
+readable language, `CompileGFlowLibrary` for an importable Go package, and
+`Parse`, `Compile`, and `CompileWithOptions` for the legacy language:
 
 ```go
 source, err := flow.Compile(`say "Hello from Go-Flow"`)
 ```
+
+### Calling GFlow from Go
+
+Library mode is separate from standalone programs. Declare exported functions
+and any Go functions they need using typed scalar signatures:
+
+```text
+# greeting.gflow
+host Upper(value: text) returns text
+
+export define Greet(name: text) returns text
+  return "Hello, " joined with Upper(name)
+end
+```
+
+In a Go module, create a `greeting` directory and generate the package:
+
+```powershell
+gflow compile -package greeting -o greeting\greeting.go greeting.gflow
+```
+
+Alternatively, an application or build tool can call
+`flow.CompileGFlowLibrary(source, "greeting")` to obtain the generated Go
+source. Compilation does not execute it. Replace the import path below with
+your module path:
+
+```go
+import (
+    "context"
+    "fmt"
+    "strings"
+
+    "example.com/app/greeting"
+)
+
+bindings := greeting.Bindings{
+    Upper: func(ctx context.Context, value string) (string, error) {
+        return strings.ToUpper(value), nil
+    },
+}
+message, err := greeting.Greet(context.Background(), bindings, "Ada")
+if err != nil {
+    return err
+}
+fmt.Println(message) // Hello, ADA
+```
+
+For a complete runnable example from the repository root:
+
+```powershell
+New-Item -ItemType Directory -Force examples\library\greeting | Out-Null
+go run .\cmd\gflow compile -package greeting -o examples\library\greeting\greeting.go examples\library\greeting.gflow
+go run examples\library\main.go
+```
+
+It prints `Hello, ADA` and `Total: 22.00`. The generated file is ignored by
+Git; remove it before running the compile command again because output files
+are never overwritten.
+
+Library signatures use `whole` (`int64`), `decimal` (`float64`), `text`
+(`string`), and `boolean` (`bool`). Exported and host function names must start
+with an uppercase letter. Every export receives a non-nil `context.Context`
+and a `Bindings` value and returns its result plus `error`. Missing host
+bindings, host errors, runtime failures, and cancellation are returned to Go;
+wrapped host errors support `errors.Is`. Each call has independent execution
+budgets. Text and decimal values crossing the boundary are checked against the
+language's text and finite-number limits.
+
+Library top level permits only an optional flow header, functions, and host
+declarations. `say` and `ask` are unavailable in library functions; provide
+explicit host bindings for I/O instead. Cancellation is cooperative: GFlow
+checks the context at function and loop steps and around host calls, but cannot
+interrupt a host function that ignores its context. Host functions are trusted
+Go code, not sandboxed. Standalone `CompileGFlow`, CLI execution, legacy
+compilation, and AI generation retain their existing behavior.
 
 Mobile apps can embed the compiler through a Go platform binding and compile
 trusted application code for the target. A mobile UI, browser host, and on-device
 LLM bindings are extension points, not bundled applications. The desktop CLI's
 process/toolchain operations are not available inside a browser, and native Go
 extensions and LLM runtimes must support the chosen target independently.
+
+## Language roadmap
+
+Go-Flow aims to let AI tools translate flexible intent into a small, verifiable
+language that interoperates directly with Go. The compiler must not silently
+guess ambiguous semantics or call an AI provider.
+
+1. **Go integration:** generate importable packages with typed exports and
+   explicit host bindings. The initial scalar-only library mode is available
+   above; richer types and effect handling remain future work.
+2. **AI tooling:** provide structured diagnostics, source ranges, and
+   machine-readable function signatures; add readable-language generation as
+   an explicit mode without changing legacy generation.
+3. **Contracts:** add optional, precisely defined input and output conditions.
+4. **Data and composition:** add lists and records with Go mappings, then
+   consider modules and capability discovery.
 
 ## Development
 

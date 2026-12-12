@@ -33,6 +33,8 @@ type gfFunction struct {
 	body         []*gfStmt
 	scope        *gfScope
 	returns      bool
+	host         bool
+	exported     bool
 }
 type gfScope struct {
 	names    map[string]*gfBinding
@@ -97,16 +99,19 @@ func gfCheck(body []*gfStmt) (*gfChecker, error) {
 				return nil, gfError(s.line, "flow header must appear once, before statements, with a nonempty name")
 			}
 		}
-		if s.kind != "define" {
+		if s.kind != "define" && s.kind != "host" {
 			continue
 		}
 		if c.functions[s.name] != nil {
 			return nil, gfError(s.line, "duplicate function %q", s.name)
 		}
-		f := &gfFunction{name: s.name, goName: fmt.Sprintf("gfF%d", len(c.ordered)), body: s.body, scope: gfNewScope(), returns: gfHasReturn(s.body)}
+		f := &gfFunction{name: s.name, goName: fmt.Sprintf("gfF%d", len(c.ordered)), body: s.body, scope: gfNewScope(), returns: s.kind == "host" || gfHasReturn(s.body), host: s.kind == "host", exported: s.exported}
 		mask := gfScalar
 		if !f.returns {
 			mask = gfVoid
+		}
+		if s.resultType != 0 {
+			mask = s.resultType
 		}
 		f.result = c.newType(mask, s.line)
 		c.functions[s.name] = f
@@ -115,13 +120,16 @@ func gfCheck(body []*gfStmt) (*gfChecker, error) {
 	}
 	// Allocate parameters after all function names are known.
 	for _, s := range body {
-		if s.kind != "define" {
+		if s.kind != "define" && s.kind != "host" {
 			continue
 		}
-		for _, name := range s.params {
+		for i, name := range s.params {
 			b, err := c.declare(s.function.scope, name, true, s.line)
 			if err != nil {
 				return nil, err
+			}
+			if len(s.paramTypes) > 0 {
+				b.typ.mask = s.paramTypes[i]
 			}
 			s.function.params = append(s.function.params, b)
 		}
@@ -130,6 +138,9 @@ func gfCheck(body []*gfStmt) (*gfChecker, error) {
 		return nil, err
 	}
 	for _, f := range c.ordered {
+		if f.host {
+			continue
+		}
 		init := map[*gfBinding]bool{}
 		for _, b := range f.params {
 			init[b] = true
@@ -138,7 +149,7 @@ func gfCheck(body []*gfStmt) (*gfChecker, error) {
 		if err != nil {
 			return nil, err
 		}
-		if f.returns && !exits {
+		if (f.returns || f.exported) && !exits {
 			return nil, gfError(f.result.line, "function %q must return a value on every path", f.name)
 		}
 	}
@@ -161,7 +172,7 @@ func (c *gfChecker) statements(body []*gfStmt, scope *gfScope, init map[*gfBindi
 			return nil, false, gfError(s.line, "unreachable sentence")
 		}
 		switch s.kind {
-		case "flow", "define":
+		case "flow", "define", "host":
 			if !top {
 				return nil, false, gfError(s.line, "headers and function definitions are only allowed at program level")
 			}

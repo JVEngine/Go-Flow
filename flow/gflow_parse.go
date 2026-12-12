@@ -30,6 +30,9 @@ type gfStmt struct {
 	exprs       []*gfExpr
 	body, other []*gfStmt
 	params      []string
+	paramTypes  []int
+	resultType  int
+	exported    bool
 	binding     *gfBinding
 	function    *gfFunction
 }
@@ -37,6 +40,7 @@ type gfStmt struct {
 type gfParser struct {
 	tokens           []gfToken
 	at, depth, nodes int
+	library          bool
 }
 
 func gfLex(source string) ([]gfToken, error) {
@@ -247,6 +251,22 @@ func (p *gfParser) statement() (*gfStmt, error) {
 	p.at++
 	s := &gfStmt{kind: strings.ToLower(t.text), line: t.line}
 	var err error
+	if p.library && (s.kind == "export" || s.kind == "host") {
+		if s.kind == "export" {
+			s.exported = true
+			s.kind = "define"
+			if err = p.need("define"); err != nil {
+				return nil, err
+			}
+		}
+		if err = p.typedSignature(s); err != nil {
+			return nil, err
+		}
+		if s.kind == "define" {
+			s.body, err = p.closedBody()
+		}
+		return s, err
+	}
 	switch s.kind {
 	case "flow":
 		if p.peek().kind != 's' {
@@ -405,6 +425,69 @@ func (p *gfParser) statement() (*gfStmt, error) {
 		}
 	}
 	return s, err
+}
+
+func (p *gfParser) typedSignature(s *gfStmt) error {
+	var err error
+	s.name, err = p.name()
+	if err != nil {
+		return err
+	}
+	if !token.IsExported(s.name) {
+		return p.fail("exported and host function names must begin with an uppercase letter")
+	}
+	if err := p.need("("); err != nil {
+		return err
+	}
+	if !p.take(")") {
+		for {
+			name, err := p.name()
+			if err != nil {
+				return err
+			}
+			if err = p.need(":"); err != nil {
+				return err
+			}
+			typ, err := p.scalarType()
+			if err != nil {
+				return err
+			}
+			s.params = append(s.params, name)
+			s.paramTypes = append(s.paramTypes, typ)
+			if len(s.params) > 64 {
+				return p.fail("function has more than 64 parameters")
+			}
+			if !p.take(",") {
+				if err = p.need(")"); err != nil {
+					return err
+				}
+				break
+			}
+		}
+	}
+	if err = p.need("returns"); err != nil {
+		return err
+	}
+	s.resultType, err = p.scalarType()
+	return err
+}
+
+func (p *gfParser) scalarType() (int, error) {
+	var typ int
+	switch strings.ToLower(p.peek().text) {
+	case "whole":
+		typ = gfInt
+	case "decimal":
+		typ = gfFloat
+	case "text":
+		typ = gfText
+	case "boolean":
+		typ = gfBool
+	default:
+		return 0, p.fail("expected scalar type: whole, decimal, text, or boolean")
+	}
+	p.at++
+	return typ, nil
 }
 func (p *gfParser) ifStatement(s *gfStmt) (*gfStmt, error) {
 	var err error

@@ -23,14 +23,28 @@ import (
 // accept parameters but do not capture program bindings. Whole arithmetic is
 // checked int64; division has float64 results, including exact quotients.
 // Exact whole quotients that lose precision in float64 fail rather than round.
-// Lists, records, intents, interop and concurrency are not supported.
+// Lists, records, intents, native interop and concurrency are not supported
+// in this standalone mode. CompileGFlowLibrary provides explicit host bindings.
 // Compile and Parse retain their separate, legacy pure-language semantics.
 func CompileGFlow(source string) (string, error) {
+	return compileGFlow(source, "", false)
+}
+
+// CompileGFlowLibrary generates an importable Go package with typed exports
+// and explicitly supplied host functions. It does not execute the source.
+func CompileGFlowLibrary(source, packageName string) (string, error) {
+	if !token.IsIdentifier(packageName) || packageName == "_" || packageName == "main" {
+		return "", fmt.Errorf("library package name must be a non-main Go identifier")
+	}
+	return compileGFlow(source, packageName, true)
+}
+
+func compileGFlow(source, packageName string, library bool) (string, error) {
 	tokens, err := gfLex(source)
 	if err != nil {
 		return "", err
 	}
-	p := &gfParser{tokens: tokens}
+	p := &gfParser{tokens: tokens, library: library}
 	body, err := p.block(true)
 	if err != nil {
 		return "", err
@@ -44,12 +58,36 @@ func CompileGFlow(source string) (string, error) {
 	if statements == 0 {
 		return "", fmt.Errorf("gflow must contain at least one statement")
 	}
+	if library {
+		exports := 0
+		for _, s := range body {
+			if s.kind != "flow" && s.kind != "define" && s.kind != "host" {
+				return "", gfError(s.line, "library top level only permits function and host declarations")
+			}
+			if s.exported {
+				exports++
+				if s.name == "Bindings" {
+					return "", gfError(s.line, "exported name %q is reserved for host bindings", s.name)
+				}
+			}
+			if err := gfLibraryStatements(s.body); err != nil {
+				return "", err
+			}
+		}
+		if exports == 0 {
+			return "", fmt.Errorf("gflow library requires at least one exported function")
+		}
+	}
 	checked, err := gfCheck(body)
 	if err != nil {
 		return "", err
 	}
 	g := &gfGenerator{}
-	g.out.WriteString(gfRuntimeSource)
+	if library {
+		g.libraryRuntime(packageName, checked)
+	} else {
+		g.out.WriteString(gfRuntimeSource)
+	}
 	for _, f := range checked.ordered {
 		fmt.Fprintf(&g.out, "\nfunc %s(gfState *gfRuntime", f.goName)
 		for _, b := range f.params {
@@ -60,6 +98,11 @@ func CompileGFlow(source string) (string, error) {
 			g.out.WriteString(" " + gfTypeName(f.result))
 		}
 		g.out.WriteString(" {\ngfState.enter(" + strconv.Itoa(f.result.line) + ")\ndefer gfState.leave()\n")
+		if f.host {
+			g.hostFunction(f)
+			g.out.WriteString("}\n")
+			continue
+		}
 		g.declarations(f.scope, len(f.params))
 		g.statements(f.body)
 		// The verifier proves all returning paths. Go still requires a final
@@ -69,12 +112,20 @@ func CompileGFlow(source string) (string, error) {
 		}
 		g.out.WriteString("}\n")
 	}
-	g.out.WriteString("\nfunc runFlow() (gfErr error) {\n")
-	g.out.WriteString("defer func() { if v := recover(); v != nil { if e, ok := v.(error); ok { gfErr = e } else { gfErr = fmt.Errorf(\"runtime error: %v\", v) } } }()\n")
-	g.out.WriteString("gfState := &gfRuntime{input: bufio.NewReader(os.Stdin)}\n_ = gfState\n")
-	g.declarations(checked.main, 0)
-	g.statements(body)
-	g.out.WriteString("return nil\n}\n")
+	if library {
+		for _, f := range checked.ordered {
+			if f.exported {
+				g.exportFunction(f)
+			}
+		}
+	} else {
+		g.out.WriteString("\nfunc runFlow() (gfErr error) {\n")
+		g.out.WriteString("defer func() { if v := recover(); v != nil { if e, ok := v.(error); ok { gfErr = e } else { gfErr = fmt.Errorf(\"runtime error: %v\", v) } } }()\n")
+		g.out.WriteString("gfState := &gfRuntime{input: bufio.NewReader(os.Stdin)}\n_ = gfState\n")
+		g.declarations(checked.main, 0)
+		g.statements(body)
+		g.out.WriteString("return nil\n}\n")
+	}
 	result, err := format.Source([]byte(g.out.String()))
 	if err != nil {
 		return "", fmt.Errorf("invalid generated gflow Go: %w", err)
@@ -92,6 +143,92 @@ func CompileGFlow(source string) (string, error) {
 		return "", fmt.Errorf("invalid generated gflow types: %w", err)
 	}
 	return string(result), nil
+}
+
+func gfLibraryStatements(body []*gfStmt) error {
+	for _, s := range body {
+		if s.kind == "say" || s.kind == "ask" {
+			return gfError(s.line, "library functions cannot use say or ask; use host bindings for I/O")
+		}
+		if err := gfLibraryStatements(s.body); err != nil {
+			return err
+		}
+		if err := gfLibraryStatements(s.other); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (g *gfGenerator) libraryRuntime(packageName string, checked *gfChecker) {
+	runtime := strings.Replace(gfRuntimeSource, "package main", "package "+packageName, 1)
+	runtime = strings.Replace(runtime, "\"bufio\"", "\"bufio\"\n\"context\"", 1)
+	runtime = strings.Replace(runtime, `func main() {
+	if err := runFlow(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+`, "", 1)
+	runtime = strings.Replace(runtime, "type gfRuntime struct { input *bufio.Reader; steps, depth int }",
+		"type gfRuntime struct { input *bufio.Reader; steps, depth int; ctx context.Context; bindings Bindings }", 1)
+	runtime = strings.Replace(runtime, "func (s *gfRuntime) step(line int) {\n",
+		"func (s *gfRuntime) step(line int) {\nif err := s.ctx.Err(); err != nil { panic(err) }\n", 1)
+	g.out.WriteString(runtime)
+	g.out.WriteString("\n// Bindings supplies the explicitly declared host functions.\ntype Bindings struct {\n")
+	for _, f := range checked.ordered {
+		if f.host {
+			fmt.Fprintf(&g.out, "%s func(context.Context", f.name)
+			for _, b := range f.params {
+				fmt.Fprintf(&g.out, ", %s", gfTypeName(b.typ))
+			}
+			fmt.Fprintf(&g.out, ") (%s, error)\n", gfTypeName(f.result))
+		}
+	}
+	g.out.WriteString("}\n")
+}
+
+func gfLibraryValue(t *gfType, value string, line int) string {
+	switch t.mask {
+	case gfText:
+		return fmt.Sprintf("gfTextJoin(%d, %s)", line, value)
+	case gfFloat:
+		return fmt.Sprintf("gfFinite(%d, %s)", line, value)
+	default:
+		return value
+	}
+}
+
+func (g *gfGenerator) hostFunction(f *gfFunction) {
+	line := f.result.line
+	fmt.Fprintf(&g.out, "if gfState.bindings.%s == nil { gfAbort(%d, %s) }\n",
+		f.name, line, strconv.Quote("missing host binding "+f.name))
+	fmt.Fprintf(&g.out, "gfValue, gfErr := gfState.bindings.%s(gfState.ctx", f.name)
+	for _, b := range f.params {
+		fmt.Fprintf(&g.out, ", %s", gfLibraryValue(b.typ, b.goName, line))
+	}
+	g.out.WriteString(")\n")
+	fmt.Fprintf(&g.out, "if gfErr != nil { panic(fmt.Errorf(%s, gfErr)) }\n",
+		strconv.Quote(fmt.Sprintf("line %d: host %s: %%w", line, f.name)))
+	g.out.WriteString("if gfErr := gfState.ctx.Err(); gfErr != nil { panic(gfErr) }\n")
+	fmt.Fprintf(&g.out, "return %s\n", gfLibraryValue(f.result, "gfValue", line))
+}
+
+func (g *gfGenerator) exportFunction(f *gfFunction) {
+	fmt.Fprintf(&g.out, "\n// %s invokes the corresponding GFlow function.\nfunc %s(ctx context.Context, bindings Bindings", f.name, f.name)
+	for i, b := range f.params {
+		fmt.Fprintf(&g.out, ", gfArg%d %s", i, gfTypeName(b.typ))
+	}
+	fmt.Fprintf(&g.out, ") (gfResult %s, gfErr error) {\n", gfTypeName(f.result))
+	g.out.WriteString("if ctx == nil { return gfResult, fmt.Errorf(\"nil context\") }\n")
+	g.out.WriteString("defer func() { if v := recover(); v != nil { if e, ok := v.(error); ok { gfErr = e } else { gfErr = fmt.Errorf(\"runtime error: %v\", v) } } }()\n")
+	g.out.WriteString("gfState := &gfRuntime{ctx: ctx, bindings: bindings}\n")
+	fmt.Fprintf(&g.out, "return %s(gfState", f.goName)
+	for i, b := range f.params {
+		fmt.Fprintf(&g.out, ", %s", gfLibraryValue(b.typ, fmt.Sprintf("gfArg%d", i), f.result.line))
+	}
+	g.out.WriteString("), nil\n}\n")
 }
 
 var gfImportMu sync.Mutex
