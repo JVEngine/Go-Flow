@@ -100,14 +100,14 @@ func gfLineRange(source string, targetLine int) (GFlowSourceRange, bool) {
 // It supports scalar values, mutable let/var and immutable const bindings,
 // say, ask, if, counted/conditional repeat, functions, and loop control.
 // Go keywords are sentence aliases, never native Go. Compilation checks syntax,
-// definite initialization and types without executing the program.
+// definite initialization, function contracts and types without executing the program.
 //
-// Bindings and function signatures have one inferred scalar type. Functions
+// Bindings and function signatures have one inferred scalar or list type. Functions
 // accept parameters but do not capture program bindings. Whole arithmetic is
 // checked int64; division has float64 results, including exact quotients.
 // Exact whole quotients that lose precision in float64 fail rather than round.
-// Lists, records, intents, native interop and concurrency are not supported
-// in this standalone mode. CompileGFlowLibrary provides explicit host bindings.
+// Records, intents, native interop and concurrency are not supported in this
+// standalone mode. CompileGFlowLibrary provides explicit host bindings.
 // Compile and Parse retain their separate, legacy pure-language semantics.
 func CompileGFlow(source string) (string, error) {
 	return compileGFlow(source, "", false)
@@ -271,7 +271,11 @@ func compileGFlow(source, packageName string, library bool) (string, error) {
 			continue
 		}
 		g.declarations(f.scope, len(f.params))
-		g.statements(f.body)
+		for _, condition := range f.requires {
+			fmt.Fprintf(&g.out, "if !(%s) { gfAbort(%d, \"precondition failed\") }\n",
+				g.expression(condition), condition.line)
+		}
+		g.statements(f.body, f.ensures)
 		// The verifier proves all returning paths. Go still requires a final
 		// terminator when a return lies inside a syntactically conditional loop.
 		if f.returns {
@@ -290,7 +294,7 @@ func compileGFlow(source, packageName string, library bool) (string, error) {
 		g.out.WriteString("defer func() { if v := recover(); v != nil { if e, ok := v.(error); ok { gfErr = e } else { gfErr = fmt.Errorf(\"runtime error: %v\", v) } } }()\n")
 		g.out.WriteString("gfState := &gfRuntime{input: bufio.NewReader(os.Stdin)}\n_ = gfState\n")
 		g.declarations(checked.main, 0)
-		g.statements(checked.program)
+		g.statements(checked.program, nil)
 		g.out.WriteString("return nil\n}\n")
 	}
 	result, err := format.Source([]byte(g.out.String()))
@@ -358,6 +362,8 @@ func (g *gfGenerator) libraryRuntime(packageName string, checked *gfChecker) {
 
 func gfLibraryValue(t *gfType, value string, line int) string {
 	switch t.mask {
+	case gfIntList, gfFloatList, gfTextList, gfBoolList:
+		return fmt.Sprintf("gfList(%d, %s)", line, value)
 	case gfText:
 		return fmt.Sprintf("gfTextJoin(%d, %s)", line, value)
 	case gfFloat:
@@ -391,11 +397,17 @@ func (g *gfGenerator) exportFunction(f *gfFunction) {
 	g.out.WriteString("if ctx == nil { return gfResult, fmt.Errorf(\"nil context\") }\n")
 	g.out.WriteString("defer func() { if v := recover(); v != nil { if e, ok := v.(error); ok { gfErr = e } else { gfErr = fmt.Errorf(\"runtime error: %v\", v) } } }()\n")
 	g.out.WriteString("gfState := &gfRuntime{ctx: ctx, bindings: bindings}\n")
-	fmt.Fprintf(&g.out, "return %s(gfState", f.goName)
+	var call strings.Builder
+	fmt.Fprintf(&call, "%s(gfState", f.goName)
 	for i, b := range f.params {
-		fmt.Fprintf(&g.out, ", %s", gfLibraryValue(b.typ, fmt.Sprintf("gfArg%d", i), f.result.line))
+		fmt.Fprintf(&call, ", %s", gfLibraryValue(b.typ, fmt.Sprintf("gfArg%d", i), f.result.line))
 	}
-	g.out.WriteString("), nil\n}\n")
+	call.WriteString(")")
+	value := call.String()
+	if f.result.mask&gfList != 0 {
+		value = gfLibraryValue(f.result, value, f.result.line)
+	}
+	fmt.Fprintf(&g.out, "return %s, nil\n}\n", value)
 }
 
 var gfImportMu sync.Mutex
@@ -416,6 +428,14 @@ func gfTypeName(t *gfType) string {
 		return "string"
 	case gfBool:
 		return "bool"
+	case gfIntList:
+		return "[]int64"
+	case gfFloatList:
+		return "[]float64"
+	case gfTextList:
+		return "[]string"
+	case gfBoolList:
+		return "[]bool"
 	}
 	return ""
 }
@@ -432,12 +452,22 @@ func gfLanguageTypeName(t *gfType) string {
 		return "text"
 	case gfBool:
 		return "boolean"
+	case gfIntList:
+		return "list of whole"
+	case gfFloatList:
+		return "list of decimal"
+	case gfTextList:
+		return "list of text"
+	case gfBoolList:
+		return "list of boolean"
 	}
 	return ""
 }
 
 func gfZero(t *gfType) string {
 	switch t.mask {
+	case gfIntList, gfFloatList, gfTextList, gfBoolList:
+		return "nil"
 	case gfText:
 		return `""`
 	case gfBool:
@@ -453,7 +483,7 @@ func (g *gfGenerator) declarations(scope *gfScope, skip int) {
 		fmt.Fprintf(&g.out, "_ = %s\n", b.goName)
 	}
 }
-func (g *gfGenerator) statements(body []*gfStmt) {
+func (g *gfGenerator) statements(body []*gfStmt, ensures []*gfExpr) {
 	for _, s := range body {
 		line := strconv.Itoa(s.line)
 		switch s.kind {
@@ -473,17 +503,26 @@ func (g *gfGenerator) statements(body []*gfStmt) {
 		case "call":
 			g.out.WriteString(g.expression(s.exprs[0]) + "\n")
 		case "return":
-			g.out.WriteString("return " + g.expression(s.exprs[0]) + "\n")
+			if len(ensures) == 0 {
+				g.out.WriteString("return " + g.expression(s.exprs[0]) + "\n")
+				break
+			}
+			g.out.WriteString("gfContractResult := " + g.expression(s.exprs[0]) + "\n")
+			for _, condition := range ensures {
+				fmt.Fprintf(&g.out, "if !(%s) { gfAbort(%d, \"postcondition failed\") }\n",
+					g.expression(condition), condition.line)
+			}
+			g.out.WriteString("return gfContractResult\n")
 		case "stop":
 			g.out.WriteString("break\n")
 		case "skip":
 			g.out.WriteString("continue\n")
 		case "if":
 			fmt.Fprintf(&g.out, "if %s {\n", g.expression(s.exprs[0]))
-			g.statements(s.body)
+			g.statements(s.body, ensures)
 			if len(s.other) > 0 {
 				g.out.WriteString("} else {\n")
-				g.statements(s.other)
+				g.statements(s.other, ensures)
 			}
 			g.out.WriteString("}\n")
 		case "repeat":
@@ -500,7 +539,7 @@ func (g *gfGenerator) statements(body []*gfStmt) {
 				fmt.Fprintf(&g.out, "for %s {\n", cond)
 			}
 			fmt.Fprintf(&g.out, "gfState.step(%s)\n", line)
-			g.statements(s.body)
+			g.statements(s.body, ensures)
 			g.out.WriteString("}\n")
 		}
 	}
@@ -518,6 +557,17 @@ func (g *gfGenerator) expression(e *gfExpr) string {
 		return strconv.Quote(e.value)
 	case "bool":
 		return e.value
+	case "list":
+		var literal strings.Builder
+		listType := gfTypeName(e.typ)
+		fmt.Fprintf(&literal, "func() %s { var gfBuilder gfListBuilder[%s];", listType, strings.TrimPrefix(listType, "[]"))
+		for _, arg := range args {
+			fmt.Fprintf(&literal, "gfBuilder.add(%s, %s);", line, arg)
+		}
+		literal.WriteString("return gfBuilder.values }()")
+		return literal.String()
+	case "index":
+		return "gfIndex(" + line + ", " + args[0] + ", " + args[1] + ")"
 	case "name":
 		return e.binding.goName
 	case "call":
@@ -642,6 +692,28 @@ func gfTextJoin(line int, values ...any) string {
 		out.WriteString(part)
 	}
 	return out.String()
+}
+type gfListBuilder[T any] struct { values []T; textBytes int }
+func (b *gfListBuilder[T]) add(line int, value T) {
+	if len(b.values) >= 65536 { gfAbort(line, "list exceeds the 65536 element limit") }
+	switch v := any(value).(type) {
+	case string:
+		if len(v) > (1<<20)-b.textBytes { gfAbort(line, "list text exceeds the 1 MiB limit") }
+		b.textBytes += len(v)
+	case float64:
+		gfFinite(line, v)
+	}
+	b.values = append(b.values, value)
+}
+func gfList[T any](line int, values []T) []T {
+	if len(values) > 65536 { gfAbort(line, "list exceeds the 65536 element limit") }
+	builder := gfListBuilder[T]{values: make([]T, 0, len(values))}
+	for _, value := range values { builder.add(line, value) }
+	return builder.values
+}
+func gfIndex[T any](line int, values []T, index int64) T {
+	if index < 0 || index >= int64(len(values)) { gfAbort(line, "list index out of bounds") }
+	return values[index]
 }
 func gfCount(line int, n int64) int64 {
 	if n < 0 { gfAbort(line, "repeat count cannot be negative") }

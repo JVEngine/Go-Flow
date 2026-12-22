@@ -27,6 +27,35 @@ end
 export define Decimal(value: decimal) returns decimal
   return value
 end
+export define Positive(value: whole) returns whole
+  requires value > 0
+  ensures result > 0
+  return value
+end
+host Change(values: list of whole) returns list of whole
+export define KeepOriginal(values: list of whole) returns whole
+  let changed be Change(values)
+  return values[0]
+end
+export define Echo(values: list of whole) returns list of whole
+  ensures result[0] is values[0]
+  return values
+end
+export define HostResult(values: list of whole) returns list of whole
+  return Change(values)
+end
+export define Decimals(values: list of decimal) returns list of decimal
+  return values
+end
+export define Texts(values: list of text) returns list of text
+  return values
+end
+export define Flags(values: list of boolean) returns list of boolean
+  return values
+end
+export define Empty() returns list of whole
+  return []
+end
 `
 	generated, err := CompileGFlowLibrary(source, "greeting")
 	if err != nil {
@@ -56,6 +85,29 @@ func TestIntegration(t *testing.T) {
     if got, err := greeting.Total(ctx, b, 20); err != nil || math.Abs(got-22) > 1e-9 { t.Fatalf("total: %v %v", got, err) }
     if _, err := greeting.Total(ctx, b, -1); err == nil || !strings.Contains(err.Error(), "expectation failed") { t.Fatalf("expectation: %v", err) }
     if got, err := greeting.IsEven(ctx, b, 4); err != nil || !got { t.Fatalf("boolean: %v %v", got, err) }
+    if got, err := greeting.Positive(ctx, b, 4); err != nil || got != 4 { t.Fatalf("contract: %v %v", got, err) }
+    if _, err := greeting.Positive(ctx, b, -1); err == nil || !strings.Contains(err.Error(), "precondition failed") { t.Fatalf("precondition: %v", err) }
+    b.Change = func(_ context.Context, values []int64) ([]int64, error) { values[0] = 99; return values, nil }
+    input := []int64{7, 8}
+    if got, err := greeting.KeepOriginal(ctx, b, input); err != nil || got != 7 || input[0] != 7 { t.Fatalf("host alias: %v %v %v", got, err, input) }
+    output, err := greeting.Echo(ctx, b, input)
+    if err != nil || len(output) != 2 || output[0] != 7 { t.Fatalf("echo: %v %v", output, err) }
+    output[0] = 10
+    if input[0] != 7 { t.Fatalf("output aliases input: %v", input) }
+    if out, err := greeting.Empty(ctx, b); err != nil || len(out) != 0 { t.Fatalf("empty: %v %v", out, err) }
+    if out, err := greeting.Flags(ctx, b, []bool{true}); err != nil || !out[0] { t.Fatalf("flags: %v %v", out, err) }
+    if _, err := greeting.Echo(ctx, b, make([]int64, 65536)); err != nil { t.Fatalf("list size boundary: %v", err) }
+    if _, err := greeting.Echo(ctx, b, make([]int64, 65537)); err == nil || !strings.Contains(err.Error(), "element limit") { t.Fatalf("list size: %v", err) }
+    if _, err := greeting.Decimals(ctx, b, []float64{math.Inf(1)}); err == nil { t.Fatal("accepted infinite list item") }
+    if _, err := greeting.Texts(ctx, b, []string{strings.Repeat("x", 1<<20), "a"}); err == nil || !strings.Contains(err.Error(), "list text exceeds") { t.Fatalf("list text limit: %v", err) }
+    retained := []int64{12}
+    b.Change = func(_ context.Context, values []int64) ([]int64, error) { return retained, nil }
+    hostOutput, err := greeting.HostResult(ctx, b, input)
+    if err != nil { t.Fatalf("host result: %v", err) }
+    retained[0] = 77
+    if hostOutput[0] != 12 { t.Fatalf("host output alias: %v", hostOutput) }
+    b.Change = func(_ context.Context, values []int64) ([]int64, error) { return make([]int64, 65537), nil }
+    if _, err := greeting.KeepOriginal(ctx, b, input); err == nil || !strings.Contains(err.Error(), "element limit") { t.Fatalf("host output size: %v", err) }
     if _, err := greeting.Decimal(ctx, b, math.Inf(1)); err == nil { t.Fatal("accepted infinite decimal") }
     if _, err := greeting.Greet(ctx, greeting.Bindings{}, "Ada"); err == nil || !strings.Contains(err.Error(), "missing host binding Upper") { t.Fatalf("missing binding: %v", err) }
     sentinel := errors.New("host failed")
@@ -120,6 +172,7 @@ func TestGFlowLibraryValidation(t *testing.T) {
 
 func TestInspectGFlowLibrary(t *testing.T) {
 	source := `host Upper(value: text) returns text
+host Transform(values: list of decimal) returns list of boolean
 export define Greet(name: text, count: whole) returns text
   return Upper(name)
 end
@@ -134,6 +187,10 @@ end`
 		{
 			Name: "Upper", Parameters: []GFlowParameter{{Name: "value", Type: "text"}},
 			Result: "text", Host: true,
+		},
+		{
+			Name: "Transform", Parameters: []GFlowParameter{{Name: "values", Type: "list of decimal"}},
+			Result: "list of boolean", Host: true,
 		},
 		{
 			Name: "Greet", Parameters: []GFlowParameter{

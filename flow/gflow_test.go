@@ -148,6 +148,14 @@ func TestGFlowVerification(t *testing.T) {
 		{"define f(x)\nif x is 1 then return x\nend\nsay f(1)", "every path"},
 		{"define f(x)\nreturn f(x)\nend\nsay f(1)", "cannot infer"},
 		{"define f(x)\nreturn x\nend", "cannot infer"},
+		{"define f(x)\nrequires x\nreturn x\nend\nsay f(1)", "incompatible types"},
+		{"define positive(x)\nreturn x > 0\nend\ndefine f(x)\nrequires positive(x)\nreturn x\nend\nsay f(1)", "function calls are not allowed in contracts"},
+		{"define positive(x)\nreturn x > 0\nend\ndefine f(x)\nensures positive(result)\nreturn x\nend\nsay f(1)", "function calls are not allowed in contracts"},
+		{"define f()\nensures result > 0\nsay 1\nend", "returns a value"},
+		{"define f(result)\nensures result > 0\nreturn 1\nend\nsay f(1)", "conflicts with the ensures result"},
+		{"define f(x)\nensures local > 0\nreturn x\nend\nsay f(1)", "unknown binding"},
+		{"define f(x)\nlet local be 1\nensures result > 0\nreturn local\nend\nsay f(1)", "must appear at the start"},
+		{"define f(x)\nensures result > 0\nrequires x > 0\nreturn x\nend\nsay f(1)", "must precede ensures"},
 		{"define f()\ndefine g()\nsay 1\nend\nend\nf()", "only allowed at program level"},
 		{"let global be 1\ndefine f()\nreturn global\nend\nsay f()", "do not capture"},
 		{"let x be 9223372036854775808\nsay x", "int64 range"},
@@ -164,7 +172,7 @@ func TestGFlowVerification(t *testing.T) {
 		{"let gfState be 1", "reserved name"},
 		{"define switch()\nreturn 1\nend\nsay switch()", "reserved name"},
 		{"say 1; panic(1)", "unsupported character"},
-		{"say [1,2]", "unsupported character"},
+		{"say [1,2]", "incompatible types"},
 		{"if true\nsay 1", "expected \"end\""},
 	}
 	for _, tc := range cases {
@@ -174,6 +182,131 @@ func TestGFlowVerification(t *testing.T) {
 				t.Fatalf("wanted %q, got %v", tc.message, err)
 			}
 		})
+	}
+}
+
+func TestGFlowContracts(t *testing.T) {
+	t.Run("conditions on successful return", func(t *testing.T) {
+		binary := gfBuildTestProgram(t, `define positive(value)
+requires value > 0
+ensures result > 0
+return value
+end
+say positive(4)
+`)
+		output, err := exec.Command(binary).CombinedOutput()
+		if err != nil || string(output) != "4\n" {
+			t.Fatalf("got %v\n%s", err, output)
+		}
+	})
+
+	t.Run("precondition runs before body", func(t *testing.T) {
+		binary := gfBuildTestProgram(t, `define positive(value)
+requires value > 0
+say "body"
+return value
+end
+say positive(0)
+`)
+		output, err := exec.Command(binary).CombinedOutput()
+		if err == nil || !strings.Contains(string(output), "precondition failed") ||
+			!strings.Contains(string(output), "line 2") || strings.Contains(string(output), "body") {
+			t.Fatalf("precondition did not stop the body: %v\n%s", err, output)
+		}
+	})
+
+	t.Run("postcondition checks returned value", func(t *testing.T) {
+		binary := gfBuildTestProgram(t, `define positive(value)
+ensures result > 0
+if value > 0 then return value
+return -1
+end
+say positive(1)
+say positive(0)
+`)
+		output, err := exec.Command(binary).CombinedOutput()
+		if err == nil || !strings.Contains(string(output), "postcondition failed") ||
+			!strings.Contains(string(output), "line 2") || !strings.HasPrefix(string(output), "1\n") {
+			t.Fatalf("postcondition did not fail: %v\n%s", err, output)
+		}
+	})
+
+	t.Run("return expression evaluated once", func(t *testing.T) {
+		binary := gfBuildTestProgram(t, `define source()
+say "evaluated"
+return 1
+end
+define checked()
+ensures result is 1
+return source()
+end
+say checked()
+`)
+		output, err := exec.Command(binary).CombinedOutput()
+		if err != nil || string(output) != "evaluated\n1\n" {
+			t.Fatalf("got %v\n%s", err, output)
+		}
+	})
+}
+
+func TestGFlowLists(t *testing.T) {
+	binary := gfBuildTestProgram(t, `define first(values)
+  ensures result > 0
+  return values[0]
+end
+let values be [10, 20]
+let alias be values
+set values to [30]
+say first(alias), values[0], ["hello", "world"][1], [true][0], [1.5][0]
+`)
+	output, err := exec.Command(binary).CombinedOutput()
+	if err != nil || string(output) != "10 30 world true 1.5\n" {
+		t.Fatalf("lists: %v\n%s", err, output)
+	}
+
+	for _, source := range []string{
+		`let values be [1, "x"]`,
+		`let values be [[1]]`,
+		`let values be []`,
+		`let values be [1]
+say values[true]`,
+		`let values be [1]
+values[0] = 2`,
+	} {
+		if _, err := CompileGFlow(source); err == nil {
+			t.Errorf("accepted invalid list program %q", source)
+		}
+	}
+
+	binary = gfBuildTestProgram(t, `let values be [1]
+ask "" into input
+if input is "negative" then say values[-1]
+say values[1]`)
+	for _, input := range []string{"negative\n", "positive\n"} {
+		cmd := exec.Command(binary)
+		cmd.Stdin = strings.NewReader(input)
+		output, err := cmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(output), "list index out of bounds") ||
+			strings.Contains(string(output), "panic:") {
+			t.Errorf("index %q: %v\n%s", input, err, output)
+		}
+	}
+}
+
+func TestGFlowListTextBudgetStopsEvaluation(t *testing.T) {
+	binary := gfBuildTestProgram(t, `define noisy()
+say "should not run"
+return "later"
+end
+ask "" into input
+let values be [input, input, noisy()]
+`)
+	cmd := exec.Command(binary)
+	cmd.Stdin = strings.NewReader(strings.Repeat("x", (1<<19)+1) + "\n")
+	output, err := cmd.CombinedOutput()
+	if err == nil || !strings.Contains(string(output), "list text exceeds") ||
+		strings.Contains(string(output), "should not run") {
+		t.Fatalf("list budget: %v\n%s", err, output)
 	}
 }
 

@@ -8,8 +8,8 @@ explicitly.
 The canonical source extension is `.gflow`. The readable-language milestone
 follows the `say`, `let`, `if`, `repeat`, `define`, and `ask` subset of the local
 JVM-Flow language reference, with Go-keyword aliases. It is not a full JFlow
-implementation: intents, lock files, concurrency, records, and package interop
-in the new language remain future work.
+implementation: intents, lock files, concurrency, records, and general package
+imports in the new language remain future work.
 
 ## Quick start
 
@@ -85,8 +85,10 @@ selects the legacy compiler explicitly, independently of the extension.
 | Conditional loop | `repeat while condition`, `while condition`, `repeat until condition`, or `for condition` ... `end` |
 | Loop control | `stop`/`break`, `skip`/`continue` |
 | Function | `define f with a and b` or `func f(a, b)` ... `end` |
+| List | `[1, 2, 3]`, `values[0]` (zero-based indexing) |
 | Call and return | `f(a, b)`, `call f with a and b`; `return expression`/`give back expression` |
 | Assertion | `expect condition` or `assert condition` |
+| Function contracts | Leading `requires condition` and `ensures condition` clauses inside a function |
 
 Keywords are case-insensitive; names are case-sensitive. Arithmetic, comparison,
 and logical operators accept symbols and English phrases such as `times`, `plus`, `is at least`, and
@@ -95,12 +97,43 @@ Text supports interpolation such as `"Hello, {name}!"`; `\{` escapes a brace.
 Go builtin calls (`len` and scalar conversions) and bitwise operators remain
 available only through the legacy compiler, selected with `-language flow`.
 
-Bindings, parameters, and returns each have one inferred scalar type:
-`int64`, `float64`, `string`, or `bool`. Assignments cannot change a binding's
-type, and calls cannot specialize a function to multiple signatures.
+Bindings, parameters, and returns each have one inferred type: `int64`,
+`float64`, `string`, `bool`, or a homogeneous list of one of those types.
+Assignments cannot change a binding's type, and calls cannot specialize a
+function to multiple signatures.
 Functions may recurse but do not capture program bindings. Returning functions
 must return on every verified path. Blocks share their enclosing function's
 scope; declarations in a loop are not guaranteed initialized after the loop.
+
+Functions may declare optional preconditions and postconditions at the start
+of the body:
+
+```text
+define positive(value)
+  requires value > 0
+  ensures result > 0
+  return value
+end
+```
+
+Every `requires` condition is checked before the body; every `ensures` condition
+is checked on every return, with `result` bound to the returned value. Contract
+conditions may use parameters, `result` in postconditions, and scalar
+expressions, but may not call functions. They fail with a line-numbered runtime
+error if false. This restriction keeps contracts free of function-call effects.
+
+```text
+let values be [10, 20, 30]
+say values[0]  # 10
+```
+
+Lists are immutable values: reassigning a binding replaces the list, and
+index assignment is not supported. Indexing starts at zero and fails with a
+line-numbered runtime error when out of bounds. List literals must contain
+elements of the same scalar type; nested lists are not supported. An empty
+literal `[]` requires a context that determines its element type, such as a
+typed library return. List equality, direct list output, and list concatenation
+are not supported in this milestone.
 
 Whole-number overflow fails rather than wrapping. Division returns `float64`,
 including exact integer quotients; exact quotients that cannot be represented
@@ -112,6 +145,7 @@ Compilation never executes the program. The new compiler bounds source to
 inference work to 8,000,000 steps. Generated programs also bound combined
 loop/function work to 1,000,000 steps, call depth to 512, and input/text
 concatenation to 1 MiB. These limits are not an operating-system sandbox.
+Each list is limited to 65,536 elements and 1 MiB of combined text elements.
 
 ## Legacy pure language
 
@@ -347,7 +381,7 @@ if err != nil {
 ### Calling GFlow from Go
 
 Library mode is separate from standalone programs. Declare exported functions
-and any Go functions they need using typed scalar signatures:
+and any Go functions they need using typed signatures:
 
 ```text
 # greeting.gflow
@@ -403,9 +437,9 @@ for _, signature := range signatures {
 ```
 
 Signatures are returned in source order. Parameter and result types use the
-language names `whole`, `decimal`, `text`, and `boolean`; `void` marks a
-non-returning internal function. `Exported` identifies public Go functions and
-`Host` identifies required Go bindings.
+language names `whole`, `decimal`, `text`, `boolean`, and `list of` those
+types; `void` marks a function with no return value. `Exported` identifies
+public Go functions and `Host` identifies required Go bindings.
 
 For a complete runnable example from the repository root:
 
@@ -420,8 +454,11 @@ Git; remove it before running the compile command again because output files
 are never overwritten.
 
 Library signatures use `whole` (`int64`), `decimal` (`float64`), `text`
-(`string`), and `boolean` (`bool`). Exported and host function names must start
-with an uppercase letter. Every export receives a non-nil `context.Context`
+(`string`), and `boolean` (`bool`). `list of whole`, `list of decimal`,
+`list of text`, and `list of boolean` map to Go slices of those types. Lists are
+copied and validated at each host or export boundary; Go callers must not mutate
+a slice concurrently while the call is copying it. Exported and host function
+names must start with an uppercase letter. Every export receives a non-nil `context.Context`
 and a `Bindings` value and returns its result plus `error`. Missing host
 bindings, host errors, runtime failures, and cancellation are returned to Go;
 wrapped host errors support `errors.Is`. Each call has independent execution
@@ -448,15 +485,17 @@ Go-Flow aims to let AI tools translate flexible intent into a small, verifiable
 language that interoperates directly with Go. The compiler must not silently
 guess ambiguous semantics or call an AI provider.
 
-1. **Go integration:** generate importable packages with typed exports and
-   explicit host bindings. The initial scalar-only library mode is available
-   above; richer types and effect handling remain future work.
+1. **Go integration:** generate importable packages with typed scalar and list
+   exports and explicit host bindings; richer types and effect handling remain
+   future work.
 2. **AI tooling:** readable-language generation, verified machine-readable
    library signatures, and structured GFlow compiler diagnostics with source
    ranges are available.
-3. **Contracts:** add optional, precisely defined input and output conditions.
-4. **Data and composition:** add lists and records with Go mappings, then
-   consider modules and capability discovery.
+3. **Contracts:** optional pure `requires`/`ensures` conditions are checked at
+   function entry and on every return.
+4. **Data and composition:** homogeneous immutable scalar lists and Go slice
+   mappings are available; records, modules, and capability discovery remain
+   future work.
 
 ## Development
 

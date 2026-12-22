@@ -49,7 +49,7 @@ README.md contains the language reference, CLI usage, and provider configuration
   `CompileGFlow` is the readable-language entry point used for `.gflow` and
   `.jflow`. Keep it separate from `Compile`, which remains the restricted
   validation boundary for AI-generated programs and legacy `.flow` files.
-  Its lexer/parser, scalar-type inference verifier, and code generator live
+  Its lexer/parser, type inference verifier, and code generator live
   in `gflow_parse.go`, `gflow_check.go`, and `gflow.go`. It verifies the complete
   formatted Go program without executing it; the generated runtime propagates
   failures through calls and recovers them into errors. `CompileGFlowWithDiagnostics`
@@ -88,17 +88,22 @@ README.md contains the language reference, CLI usage, and provider configuration
   full Go syntax compatibility; intent resolution, lock files, concurrency,
   records, and general new-language package imports are not implemented.
 - Readable bindings and signatures have one inferred scalar type (`int64`,
-  `float64`, `string`, `bool`). `let`/`var` are mutable, `const` is immutable;
+  `float64`, `string`, `bool`) or a homogeneous immutable list of a scalar.
+  Lists map to Go slices and are copied and validated at host/export boundaries.
+  `let`/`var` are mutable, `const` is immutable;
   assignments cannot change types. Recursive functions are supported, but
   cannot capture program bindings or have polymorphic signatures. Blocks share
   their enclosing function/program scope; definite initialization is checked
-  across branches and loops. Whole arithmetic overflow fails, and division
-  returns `float64` even for exact quotients.
+  across branches and loops. Optional `requires` and `ensures` clauses run at
+  function entry and on every return; contracts may reference parameters and
+  postcondition `result`, but cannot call functions. Whole arithmetic overflow
+  fails, and division returns `float64` even for exact quotients.
   Go builtin conversions, `len`, and bitwise operators remain legacy-only.
 - The new compiler has separate budgets: 1 MiB source, 4 KiB expressions,
   depth 128, 10,000 syntax nodes, and 8,000,000 inference steps. Generated
   programs bound combined loop/call steps to 1,000,000, call depth to 512,
-  and input/text concatenation to 1 MiB.
+  and input/text concatenation to 1 MiB. Lists are limited to 65,536 elements
+  and 1 MiB of combined text elements.
 
 - In the legacy pure compiler, normalize aliases into existing statement kinds:
   `set ... to` and
