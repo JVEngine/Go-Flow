@@ -52,17 +52,21 @@ README.md contains the language reference, CLI usage, and provider configuration
   Its lexer/parser, scalar-type inference verifier, and code generator live
   in `gflow_parse.go`, `gflow_check.go`, and `gflow.go`. It verifies the complete
   formatted Go program without executing it; the generated runtime propagates
-  failures through calls and recovers them into errors.
+  failures through calls and recovers them into errors. `CompileGFlowWithDiagnostics`
+  returns structured phase codes and line-level source ranges without changing
+  the existing `CompileGFlow` error contract.
   `CompileGFlowLibrary` separately emits an importable package with typed
-  exports and explicit host bindings; library mode disallows direct `say`/`ask`
+  exports and explicit host bindings; `InspectGFlowLibrary` returns those
+  verified signatures in source order. Library mode disallows direct `say`/`ask`
   and top-level executable statements.
 - `cmd/gflow` owns file I/O, flags, timeouts, and subprocesses. `compile` emits
   source; `check`, `build`, and `run` compile it with the Go toolchain in an
   OS temporary directory. Only `run` executes the resulting program.
   `generate` constructs an `ai.Generator` whose validation callback calls
-  `flow.Compile`, then returns or saves the validated flow, never executing it.
-  Canonical `.gflow`/`.jflow` outputs additionally pass `CompileGFlow` so that
-  saved generation is accepted by the compiler selected for that extension.
+  `flow.Compile` for legacy output or `CompileGFlow` for readable output, then
+  returns or saves the validated flow, never executing it. Explicit
+  `-language gflow` and `.gflow`/`.jflow` output select readable generation;
+  legacy generation remains the default.
 - Package boundaries: keep language parsing/checking/generation in `flow`, HTTP/
   CLI/local-model adaptation in `ai`, and user-facing I/O and process control in
   `cmd/gflow`. The packages use only the Go standard library; do not add third-party
@@ -106,7 +110,8 @@ README.md contains the language reference, CLI usage, and provider configuration
   bindings, operators, `len`, and the scalar conversions `int64`, `uint64`,
   `float64`, `string`, and `bool`. Changes must keep parser validation,
   type checking, generated code, `ai.SystemInstruction`, and README examples
-  consistent; AI output must remain pure.
+  consistent; legacy AI output must remain pure. Readable generation uses
+  `ai.GFlowSystemInstruction` and the readable compiler.
 - AI generation is only performed by `generate`. `-ai=false` disables it
   before prompt input or provider invocation; `-ai=true` enables it. Neither
   setting permits models to run during compile/check/build/run.

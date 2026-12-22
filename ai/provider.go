@@ -32,6 +32,20 @@ Never emit imports, native Go blocks, function definitions, or side effects.
 Correct obvious spelling mistakes and typos in the user's requested flow
 while preserving their intended meaning; do not explain corrections in output.`
 
+// GFlowSystemInstruction restricts generation to the readable GFlow language.
+const GFlowSystemInstruction = `Output only readable GFlow syntax, without explanations or markdown:
+Use sentence forms such as:
+let total be 3 times 12
+expect total is 36
+say total
+You may also use Go-keyword aliases: var, const, if/else, for, func, and return.
+Use only supported GFlow scalar expressions, functions, decisions, loops, and text input.
+Never emit imports, native Go blocks, or unsupported Go/JFlow features.
+Correct obvious spelling mistakes and typos in the user's requested flow
+while preserving their intended meaning; do not explain corrections in output.`
+
+const instructionSeparator = "\n\nUser request:\n"
+
 type Provider interface {
 	Generate(context.Context, string) (string, error)
 }
@@ -47,7 +61,15 @@ type HTTPProvider struct {
 }
 
 func (p HTTPProvider) Generate(ctx context.Context, prompt string) (string, error) {
-	prompt = strings.TrimPrefix(prompt, SystemInstruction+"\n\nUser request:\n")
+	return p.GenerateWithInstruction(ctx, SystemInstruction, prompt)
+}
+
+// GenerateWithInstruction sends the instruction as the system message and the
+// prompt as the user message.
+func (p HTTPProvider) GenerateWithInstruction(ctx context.Context, instruction, prompt string) (string, error) {
+	if instruction == "" {
+		instruction = SystemInstruction
+	}
 	u, err := url.Parse(p.URL)
 	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Fragment != "" {
 		return "", errors.New("AI HTTP endpoint must be an explicit http(s) URL without user information or fragment")
@@ -65,7 +87,7 @@ func (p HTTPProvider) Generate(ctx context.Context, prompt string) (string, erro
 	}{
 		Model: p.Model,
 		Messages: []map[string]string{
-			{"role": "system", "content": SystemInstruction},
+			{"role": "system", "content": instruction},
 			{"role": "user", "content": prompt},
 		},
 	})
@@ -146,6 +168,11 @@ type CLIProvider struct {
 }
 
 func (p CLIProvider) Generate(ctx context.Context, prompt string) (string, error) {
+	return p.GenerateWithInstruction(ctx, SystemInstruction, prompt)
+}
+
+// GenerateWithInstruction supplies the instruction and prompt through stdin.
+func (p CLIProvider) GenerateWithInstruction(ctx context.Context, instruction, prompt string) (string, error) {
 	if strings.TrimSpace(p.Command) == "" {
 		return "", errors.New("AI CLI executable is required")
 	}
@@ -154,7 +181,7 @@ func (p CLIProvider) Generate(ctx context.Context, prompt string) (string, error
 		return "", err
 	}
 	cmd := exec.CommandContext(ctx, p.Command, p.Args...)
-	cmd.Stdin = strings.NewReader(instruct(prompt) + "\n")
+	cmd.Stdin = strings.NewReader(formatInstruction(instruction, prompt) + "\n")
 	stdout, stderr := &boundedBuffer{limit: limit}, &boundedBuffer{limit: limit}
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	cmd.WaitDelay = time.Second
@@ -215,6 +242,12 @@ type LocalProvider struct {
 }
 
 func (p LocalProvider) Generate(ctx context.Context, prompt string) (string, error) {
+	return p.GenerateWithInstruction(ctx, SystemInstruction, prompt)
+}
+
+// GenerateWithInstruction stores the requested instruction and prompt in the
+// private prompt file used by the local model.
+func (p LocalProvider) GenerateWithInstruction(ctx context.Context, instruction, prompt string) (string, error) {
 	if strings.TrimSpace(p.ModelPath) == "" {
 		return "", errors.New("local AI model path is required; install a compatible model first")
 	}
@@ -234,7 +267,7 @@ func (p LocalProvider) Generate(ctx context.Context, prompt string) (string, err
 		return "", errors.New("could not create private local AI prompt file")
 	}
 	defer os.Remove(file.Name())
-	_, writeErr := io.WriteString(file, instruct(prompt)+"\n")
+	_, writeErr := io.WriteString(file, formatInstruction(instruction, prompt)+"\n")
 	closeErr := file.Close()
 	if writeErr != nil || closeErr != nil {
 		return "", errors.New("could not write private local AI prompt file")
@@ -246,7 +279,7 @@ func (p LocalProvider) Generate(ctx context.Context, prompt string) (string, err
 	cli.Args = append(append([]string(nil), cli.Args...),
 		"--offline", "--model", p.ModelPath, "--file", file.Name(),
 		"--single-turn", "--no-display-prompt", "--simple-io", "--log-disable")
-	return cli.Generate(ctx, prompt)
+	return cli.GenerateWithInstruction(ctx, instruction, prompt)
 }
 
 // Generator chooses external when configured, otherwise local. External
@@ -254,7 +287,9 @@ func (p LocalProvider) Generate(ctx context.Context, prompt string) (string, err
 type Generator struct {
 	External Provider
 	Local    Provider
-	Validate func(string) error
+	// Instruction overrides the generation rules; empty uses SystemInstruction.
+	Instruction string
+	Validate    func(string) error
 }
 
 func (g Generator) Generate(ctx context.Context, prompt string) (string, error) {
@@ -271,7 +306,19 @@ func (g Generator) Generate(ctx context.Context, prompt string) (string, error) 
 	if provider == nil {
 		return "", errors.New("no AI provider configured")
 	}
-	text, err := provider.Generate(ctx, instruct(prompt))
+	instruction := g.Instruction
+	if instruction == "" {
+		instruction = SystemInstruction
+	}
+	var text string
+	var err error
+	if instructed, ok := provider.(interface {
+		GenerateWithInstruction(context.Context, string, string) (string, error)
+	}); ok {
+		text, err = instructed.GenerateWithInstruction(ctx, instruction, prompt)
+	} else {
+		text, err = provider.Generate(ctx, formatInstruction(instruction, prompt))
+	}
 	if err != nil {
 		return "", fmt.Errorf("generate flow: %w", err)
 	}
@@ -288,11 +335,11 @@ func (g Generator) Generate(ctx context.Context, prompt string) (string, error) 
 	return text, nil
 }
 
-func instruct(prompt string) string {
-	if strings.HasPrefix(prompt, SystemInstruction+"\n\nUser request:\n") {
-		return prompt
+func formatInstruction(instruction, prompt string) string {
+	if instruction == "" {
+		instruction = SystemInstruction
 	}
-	return SystemInstruction + "\n\nUser request:\n" + prompt
+	return instruction + instructionSeparator + prompt
 }
 
 func stripFence(text string) string {

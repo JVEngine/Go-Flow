@@ -134,14 +134,26 @@ func command(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		if len(*prompt) > 1<<20 {
 			return errors.New("prompt exceeds the 1 MiB limit")
 		}
-		generator := ai.Generator{Validate: func(source string) error {
-			_, err := flow.Compile(source)
-			if err == nil && (*language == "gflow" || (*language == "auto" &&
-				(filepath.Ext(*output) == ".gflow" || filepath.Ext(*output) == ".jflow"))) {
-				_, err = flow.CompileGFlow(source)
+		generationLanguage := *language
+		if generationLanguage == "auto" {
+			generationLanguage = "flow"
+			if filepath.Ext(*output) == ".gflow" || filepath.Ext(*output) == ".jflow" {
+				generationLanguage = "gflow"
 			}
+		}
+		instruction := ai.SystemInstruction
+		validate := func(source string) error {
+			_, err := flow.Compile(source)
 			return err
-		}}
+		}
+		if generationLanguage == "gflow" {
+			instruction = ai.GFlowSystemInstruction
+			validate = func(source string) error {
+				_, err := flow.CompileGFlow(source)
+				return err
+			}
+		}
+		generator := ai.Generator{Instruction: instruction, Validate: validate}
 		if *endpoint != "" {
 			generator.External = ai.HTTPProvider{URL: *endpoint, Model: *model, APIKey: os.Getenv("GFLOW_API_KEY")}
 		} else if *cli != "" {

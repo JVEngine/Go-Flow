@@ -1,6 +1,7 @@
 package flow
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -173,6 +174,52 @@ func TestGFlowVerification(t *testing.T) {
 				t.Fatalf("wanted %q, got %v", tc.message, err)
 			}
 		})
+	}
+}
+
+func TestCompileGFlowWithDiagnostics(t *testing.T) {
+	source := "say \"é\"\r\nsay \"é\", missing"
+	_, diagnostics, err := CompileGFlowWithDiagnostics(source)
+	if err == nil || len(diagnostics) != 1 {
+		t.Fatalf("expected one diagnostic, got %#v, %v", diagnostics, err)
+	}
+	diagnostic := diagnostics[0]
+	if diagnostic.Code != "gflow.check" ||
+		diagnostic.Message != `unknown binding "missing" (functions do not capture program bindings)` {
+		t.Fatalf("unexpected diagnostic: %#v", diagnostic)
+	}
+	wantStart := strings.Index(source, "say \"é\", missing")
+	if diagnostic.Range == nil || *diagnostic.Range != (GFlowSourceRange{
+		Start: wantStart, End: len(source), StartLine: 2, StartColumn: 1, EndLine: 2, EndColumn: 17,
+	}) {
+		t.Fatalf("unexpected source range: %#v", diagnostic.Range)
+	}
+	if err.Error() != "line 2: unknown binding \"missing\" (functions do not capture program bindings)" {
+		t.Fatalf("CompileGFlow error compatibility changed: %v", err)
+	}
+	encoded, err := json.Marshal(diagnostic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(encoded), `"code":"gflow.check"`) ||
+		!strings.Contains(string(encoded), `"startLine":2`) {
+		t.Fatalf("diagnostic JSON is missing structured fields: %s", encoded)
+	}
+
+	if _, diagnostics, err := CompileGFlowWithDiagnostics("say 42"); err != nil || len(diagnostics) != 0 {
+		t.Fatalf("valid source returned diagnostics: %#v, %v", diagnostics, err)
+	}
+	for _, tc := range []struct {
+		source, code string
+	}{
+		{"say @", "gflow.lex"},
+		{"if true\nsay 1", "gflow.parse"},
+		{"# no executable statements", "gflow.validate"},
+	} {
+		_, diagnostics, err := CompileGFlowWithDiagnostics(tc.source)
+		if err == nil || len(diagnostics) != 1 || diagnostics[0].Code != tc.code {
+			t.Errorf("%q: got %#v, %v; want %s", tc.source, diagnostics, err, tc.code)
+		}
 	}
 }
 

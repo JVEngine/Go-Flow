@@ -1,6 +1,7 @@
 package flow
 
 import (
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/format"
@@ -12,6 +13,88 @@ import (
 	"strings"
 	"sync"
 )
+
+type gfDiagnosticError struct {
+	code string
+	err  error
+}
+
+func (e gfDiagnosticError) Error() string { return e.err.Error() }
+func (e gfDiagnosticError) Unwrap() error { return e.err }
+
+func gfWrapDiagnosticError(code string, err error) error {
+	var diagnostic gfDiagnosticError
+	if errors.As(err, &diagnostic) {
+		return err
+	}
+	return gfDiagnosticError{code: code, err: err}
+}
+
+func gfDiagnostic(source string, err error) GFlowDiagnostic {
+	diagnostic := GFlowDiagnostic{Code: "gflow.compile", Message: err.Error()}
+	var coded gfDiagnosticError
+	if errors.As(err, &coded) {
+		diagnostic.Code = coded.code
+	}
+	line, message, ok := gfErrorLine(err.Error())
+	if !ok {
+		return diagnostic
+	}
+	diagnostic.Message = message
+	rangeValue, ok := gfLineRange(source, line)
+	if ok {
+		diagnostic.Range = &rangeValue
+	}
+	return diagnostic
+}
+
+func gfErrorLine(message string) (int, string, bool) {
+	if !strings.HasPrefix(message, "line ") {
+		return 0, message, false
+	}
+	lineText, detail, ok := strings.Cut(strings.TrimPrefix(message, "line "), ": ")
+	if !ok {
+		return 0, message, false
+	}
+	line, err := strconv.Atoi(lineText)
+	if err != nil || line < 1 {
+		return 0, message, false
+	}
+	return line, detail, true
+}
+
+func gfLineRange(source string, targetLine int) (GFlowSourceRange, bool) {
+	offset, line := 0, 1
+	for offset <= len(source) {
+		end := strings.IndexByte(source[offset:], '\n')
+		lineEnd := len(source)
+		if end >= 0 {
+			lineEnd = offset + end
+		}
+		contentEnd := lineEnd
+		if contentEnd > offset && source[contentEnd-1] == '\r' {
+			contentEnd--
+		}
+		if line == targetLine {
+			content := source[offset:contentEnd]
+			columnEnd := len([]rune(content)) + 1
+			return GFlowSourceRange{
+				Start:       offset,
+				End:         contentEnd,
+				StartLine:   line,
+				StartColumn: 1,
+				EndLine:     line,
+				EndColumn:   columnEnd,
+			}, true
+		}
+		if end < 0 {
+			break
+		}
+		offset = lineEnd + 1
+		line++
+	}
+	return GFlowSourceRange{}, false
+}
 
 // CompileGFlow compiles the readable .gflow milestone to standalone, typed Go.
 // It supports scalar values, mutable let/var and immutable const bindings,
@@ -30,6 +113,36 @@ func CompileGFlow(source string) (string, error) {
 	return compileGFlow(source, "", false)
 }
 
+// GFlowSourceRange is a half-open source range. Offsets are UTF-8 byte offsets;
+// line and column values are one-based, with columns counting Unicode code points.
+type GFlowSourceRange struct {
+	Start       int `json:"start"`
+	End         int `json:"end"`
+	StartLine   int `json:"startLine"`
+	StartColumn int `json:"startColumn"`
+	EndLine     int `json:"endLine"`
+	EndColumn   int `json:"endColumn"`
+}
+
+// GFlowDiagnostic describes one compiler error and its source location when
+// the error can be associated with a source line.
+type GFlowDiagnostic struct {
+	Code    string            `json:"code"`
+	Message string            `json:"message"`
+	Range   *GFlowSourceRange `json:"range,omitempty"`
+}
+
+// CompileGFlowWithDiagnostics compiles readable GFlow and returns the first
+// compiler diagnostic on failure. The returned error retains the same message
+// as CompileGFlow for compatibility.
+func CompileGFlowWithDiagnostics(source string) (string, []GFlowDiagnostic, error) {
+	generated, err := CompileGFlow(source)
+	if err != nil {
+		return "", []GFlowDiagnostic{gfDiagnostic(source, err)}, err
+	}
+	return generated, nil, nil
+}
+
 // CompileGFlowLibrary generates an importable Go package with typed exports
 // and explicitly supplied host functions. It does not execute the source.
 func CompileGFlowLibrary(source, packageName string) (string, error) {
@@ -39,15 +152,57 @@ func CompileGFlowLibrary(source, packageName string) (string, error) {
 	return compileGFlow(source, packageName, true)
 }
 
-func compileGFlow(source, packageName string, library bool) (string, error) {
+// GFlowParameter describes a typed function parameter in a GFlow library.
+type GFlowParameter struct {
+	Name string `json:"name"`
+	Type string `json:"type"`
+}
+
+// GFlowSignature describes a verified library function or host binding.
+type GFlowSignature struct {
+	Name       string           `json:"name"`
+	Parameters []GFlowParameter `json:"parameters"`
+	Result     string           `json:"result"`
+	Exported   bool             `json:"exported"`
+	Host       bool             `json:"host"`
+}
+
+// InspectGFlowLibrary returns verified function signatures in source order.
+// It applies the same source-level validation as CompileGFlowLibrary without
+// generating Go.
+func InspectGFlowLibrary(source string) ([]GFlowSignature, error) {
+	checked, err := analyzeGFlow(source, true)
+	if err != nil {
+		return nil, err
+	}
+	signatures := make([]GFlowSignature, 0, len(checked.ordered))
+	for _, function := range checked.ordered {
+		signature := GFlowSignature{
+			Name:     function.name,
+			Result:   gfLanguageTypeName(function.result),
+			Exported: function.exported,
+			Host:     function.host,
+		}
+		for _, parameter := range function.params {
+			signature.Parameters = append(signature.Parameters, GFlowParameter{
+				Name: parameter.name,
+				Type: gfLanguageTypeName(parameter.typ),
+			})
+		}
+		signatures = append(signatures, signature)
+	}
+	return signatures, nil
+}
+
+func analyzeGFlow(source string, library bool) (*gfChecker, error) {
 	tokens, err := gfLex(source)
 	if err != nil {
-		return "", err
+		return nil, gfWrapDiagnosticError("gflow.lex", err)
 	}
 	p := &gfParser{tokens: tokens, library: library}
 	body, err := p.block(true)
 	if err != nil {
-		return "", err
+		return nil, gfWrapDiagnosticError("gflow.parse", err)
 	}
 	statements := 0
 	for _, s := range body {
@@ -56,29 +211,41 @@ func compileGFlow(source, packageName string, library bool) (string, error) {
 		}
 	}
 	if statements == 0 {
-		return "", fmt.Errorf("gflow must contain at least one statement")
+		err := errors.New("gflow must contain at least one statement")
+		return nil, gfWrapDiagnosticError("gflow.validate", err)
 	}
 	if library {
 		exports := 0
 		for _, s := range body {
 			if s.kind != "flow" && s.kind != "define" && s.kind != "host" {
-				return "", gfError(s.line, "library top level only permits function and host declarations")
+				err := gfError(s.line, "library top level only permits function and host declarations")
+				return nil, gfWrapDiagnosticError("gflow.validate", err)
 			}
 			if s.exported {
 				exports++
 				if s.name == "Bindings" {
-					return "", gfError(s.line, "exported name %q is reserved for host bindings", s.name)
+					err := gfError(s.line, "exported name %q is reserved for host bindings", s.name)
+					return nil, gfWrapDiagnosticError("gflow.validate", err)
 				}
 			}
 			if err := gfLibraryStatements(s.body); err != nil {
-				return "", err
+				return nil, gfWrapDiagnosticError("gflow.validate", err)
 			}
 		}
 		if exports == 0 {
-			return "", fmt.Errorf("gflow library requires at least one exported function")
+			err := errors.New("gflow library requires at least one exported function")
+			return nil, gfWrapDiagnosticError("gflow.validate", err)
 		}
 	}
 	checked, err := gfCheck(body)
+	if err != nil {
+		return nil, gfWrapDiagnosticError("gflow.check", err)
+	}
+	return checked, nil
+}
+
+func compileGFlow(source, packageName string, library bool) (string, error) {
+	checked, err := analyzeGFlow(source, library)
 	if err != nil {
 		return "", err
 	}
@@ -123,24 +290,24 @@ func compileGFlow(source, packageName string, library bool) (string, error) {
 		g.out.WriteString("defer func() { if v := recover(); v != nil { if e, ok := v.(error); ok { gfErr = e } else { gfErr = fmt.Errorf(\"runtime error: %v\", v) } } }()\n")
 		g.out.WriteString("gfState := &gfRuntime{input: bufio.NewReader(os.Stdin)}\n_ = gfState\n")
 		g.declarations(checked.main, 0)
-		g.statements(body)
+		g.statements(checked.program)
 		g.out.WriteString("return nil\n}\n")
 	}
 	result, err := format.Source([]byte(g.out.String()))
 	if err != nil {
-		return "", fmt.Errorf("invalid generated gflow Go: %w", err)
+		return "", gfWrapDiagnosticError("gflow.generate", fmt.Errorf("invalid generated gflow Go: %w", err))
 	}
 	files := token.NewFileSet()
 	file, err := parser.ParseFile(files, "gflow.go", result, 0)
 	if err != nil {
-		return "", fmt.Errorf("invalid generated gflow Go: %w", err)
+		return "", gfWrapDiagnosticError("gflow.generate", fmt.Errorf("invalid generated gflow Go: %w", err))
 	}
 	gfImportMu.Lock()
 	config := types.Config{Importer: gfImports, Sizes: types.SizesFor("gc", "386")}
 	_, err = config.Check("gflow", files, []*ast.File{file}, nil)
 	gfImportMu.Unlock()
 	if err != nil {
-		return "", fmt.Errorf("invalid generated gflow types: %w", err)
+		return "", gfWrapDiagnosticError("gflow.generate", fmt.Errorf("invalid generated gflow types: %w", err))
 	}
 	return string(result), nil
 }
@@ -252,6 +419,23 @@ func gfTypeName(t *gfType) string {
 	}
 	return ""
 }
+
+func gfLanguageTypeName(t *gfType) string {
+	switch t.mask {
+	case gfVoid:
+		return "void"
+	case gfInt:
+		return "whole"
+	case gfFloat:
+		return "decimal"
+	case gfText:
+		return "text"
+	case gfBool:
+		return "boolean"
+	}
+	return ""
+}
+
 func gfZero(t *gfType) string {
 	switch t.mask {
 	case gfText:

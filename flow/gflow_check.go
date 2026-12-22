@@ -50,6 +50,7 @@ type gfChecker struct {
 	constraints []gfConstraint
 	functions   map[string]*gfFunction
 	ordered     []*gfFunction
+	program     []*gfStmt
 	main        *gfScope
 	next        int
 }
@@ -92,7 +93,7 @@ func gfHasReturn(body []*gfStmt) bool {
 	return false
 }
 func gfCheck(body []*gfStmt) (*gfChecker, error) {
-	c := &gfChecker{functions: map[string]*gfFunction{}, main: gfNewScope()}
+	c := &gfChecker{functions: map[string]*gfFunction{}, program: body, main: gfNewScope()}
 	for i, s := range body {
 		if s.kind == "flow" {
 			if i != 0 || s.name == "" {

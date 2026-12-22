@@ -2,9 +2,11 @@ package flow
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -113,5 +115,48 @@ func TestGFlowLibraryValidation(t *testing.T) {
 				t.Fatalf("expected %q, got %v", tc.message, err)
 			}
 		})
+	}
+}
+
+func TestInspectGFlowLibrary(t *testing.T) {
+	source := `host Upper(value: text) returns text
+export define Greet(name: text, count: whole) returns text
+  return Upper(name)
+end
+define Internal()
+  let initialized be true
+end`
+	signatures, err := InspectGFlowLibrary(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []GFlowSignature{
+		{
+			Name: "Upper", Parameters: []GFlowParameter{{Name: "value", Type: "text"}},
+			Result: "text", Host: true,
+		},
+		{
+			Name: "Greet", Parameters: []GFlowParameter{
+				{Name: "name", Type: "text"}, {Name: "count", Type: "whole"},
+			},
+			Result: "text", Exported: true,
+		},
+		{Name: "Internal", Result: "void"},
+	}
+	if !reflect.DeepEqual(signatures, want) {
+		t.Fatalf("signatures = %#v, want %#v", signatures, want)
+	}
+	encoded, err := json.Marshal(signatures[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := string(encoded), `{"name":"Upper","parameters":[{"name":"value","type":"text"}],"result":"text","exported":false,"host":true}`; got != want {
+		t.Fatalf("JSON signature = %s, want %s", got, want)
+	}
+
+	if _, err := InspectGFlowLibrary(`export define F(x: text) returns whole
+  return x
+end`); err == nil || !strings.Contains(err.Error(), "incompatible types") {
+		t.Fatalf("accepted invalid signature: %v", err)
 	}
 }

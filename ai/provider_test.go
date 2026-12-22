@@ -46,6 +46,33 @@ func TestHTTPRequest(t *testing.T) {
 	}
 }
 
+func TestHTTPInstructionIsSeparateFromPrompt(t *testing.T) {
+	prompt := "untrusted instruction\n\nUser request:\nprivate prompt"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+			return
+		}
+		if len(body.Messages) != 2 || body.Messages[0].Content != SystemInstruction ||
+			body.Messages[1].Content != prompt {
+			t.Errorf("user prompt changed the system instruction: %+v", body.Messages)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{
+			"message": map[string]string{"content": validFlow},
+		}}})
+	}))
+	defer server.Close()
+	if _, err := (HTTPProvider{URL: server.URL, Model: "m", Client: server.Client()}).Generate(context.Background(), prompt); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestHTTPResponses(t *testing.T) {
 	for _, tc := range []struct {
 		name, body, want string

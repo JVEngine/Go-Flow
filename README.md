@@ -174,8 +174,8 @@ re-indexes the repository.
 offline local model when `-local-model` is set.
 If no external LLM is configured and generation fails, it prints the options:
 use an external endpoint (`-endpoint`), an external LLM CLI (`-llm-cli`), or
-another local model (`-local-model` with `-local-cli`). The generated flow is
-always checked with `flow.Compile` before it is returned.
+another local model (`-local-model` with `-local-cli`). Generated source is
+checked by the compiler selected for its language before it is returned.
 
 ## CLI
 
@@ -207,9 +207,16 @@ Generation is enabled by default only for the explicit `generate` command.
 Use `gflow generate -ai=false` to disable it; this fails before reading a prompt
 or contacting a provider. `-ai=true` enables it. `check`, `compile`, `build`, and
 `run` never invoke AI, regardless of the flag. Generated programs remain in the
-legacy pure subset rather than using interactive input or the new control flow.
-When saving a `.gflow`/`.jflow` file or selecting `-language gflow`, generation
-also validates against the readable compiler before writing any output.
+legacy pure subset by default. Select readable-language generation with
+`-language gflow`, or save to `.gflow`/`.jflow` to select it automatically.
+Readable generation uses only `CompileGFlow`; it can produce supported readable
+constructs such as mutable bindings and loops without passing through the
+separate legacy compiler. Select `-language flow` to keep legacy generation
+even when the output filename has a readable-language extension.
+
+```sh
+gflow generate -language gflow -prompt "add two to 40 and show the answer" -o answer.gflow
+```
 
 ### External HTTP model
 
@@ -321,6 +328,22 @@ readable language, `CompileGFlowLibrary` for an importable Go package, and
 source, err := flow.Compile(`say "Hello from Go-Flow"`)
 ```
 
+For machine-readable errors from the readable compiler, use
+`CompileGFlowWithDiagnostics`. It returns the usual error plus a diagnostic
+with a stable phase code (`gflow.lex`, `gflow.parse`, `gflow.validate`,
+`gflow.check`, or `gflow.generate`). Source ranges cover the affected source
+line, use half-open UTF-8 byte offsets, and report one-based line and
+Unicode-code-point columns:
+
+```go
+_, diagnostics, err := flow.CompileGFlowWithDiagnostics(source)
+if err != nil {
+    for _, diagnostic := range diagnostics {
+        fmt.Printf("%s at %+v: %s\n", diagnostic.Code, diagnostic.Range, diagnostic.Message)
+    }
+}
+```
+
 ### Calling GFlow from Go
 
 Library mode is separate from standalone programs. Declare exported functions
@@ -367,6 +390,23 @@ if err != nil {
 fmt.Println(message) // Hello, ADA
 ```
 
+Tooling can retrieve the same type-checked signatures without generating Go:
+
+```go
+signatures, err := flow.InspectGFlowLibrary(source)
+if err != nil {
+    return err
+}
+for _, signature := range signatures {
+    fmt.Println(signature.Name, signature.Parameters, signature.Result, signature.Exported, signature.Host)
+}
+```
+
+Signatures are returned in source order. Parameter and result types use the
+language names `whole`, `decimal`, `text`, and `boolean`; `void` marks a
+non-returning internal function. `Exported` identifies public Go functions and
+`Host` identifies required Go bindings.
+
 For a complete runnable example from the repository root:
 
 ```powershell
@@ -411,9 +451,9 @@ guess ambiguous semantics or call an AI provider.
 1. **Go integration:** generate importable packages with typed exports and
    explicit host bindings. The initial scalar-only library mode is available
    above; richer types and effect handling remain future work.
-2. **AI tooling:** provide structured diagnostics, source ranges, and
-   machine-readable function signatures; add readable-language generation as
-   an explicit mode without changing legacy generation.
+2. **AI tooling:** readable-language generation, verified machine-readable
+   library signatures, and structured GFlow compiler diagnostics with source
+   ranges are available.
 3. **Contracts:** add optional, precisely defined input and output conditions.
 4. **Data and composition:** add lists and records with Go mappings, then
    consider modules and capability discovery.
