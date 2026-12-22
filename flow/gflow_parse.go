@@ -29,6 +29,8 @@ type gfStmt struct {
 	line        int
 	exprs       []*gfExpr
 	body, other []*gfStmt
+	requires    []*gfExpr
+	ensures     []*gfExpr
 	params      []string
 	paramTypes  []int
 	resultType  int
@@ -126,7 +128,7 @@ func gfLex(source string) ([]gfToken, error) {
 					i += size
 				}
 				out = append(out, gfToken{text: source[start:i], line: line, pos: start, kind: 'w'})
-			} else if strings.ContainsRune("()+-*/%,=!<>:&|", r) {
+			} else if strings.ContainsRune("()[]+-*/%,=!<>:&|", r) {
 				i += size
 				if i < len(source) && (source[i] == '=' && strings.ContainsRune("=!<>", r) ||
 					source[i] == c && (c == '&' || c == '|')) {
@@ -183,7 +185,7 @@ func gfValidName(name string) bool {
 		"while", "repeat", "until", "return", "use", "new", "call", "require", "ensure", "attempt",
 		"fail", "say", "print", "show", "for", "each", "in", "from", "by", "stop", "skip", "do",
 		"var", "const", "func", "break", "continue", "go", "import", "package", "ask", "increase", "decrease",
-		"expect", "assert", "flow", "give":
+		"expect", "assert", "flow", "give", "requires", "ensures":
 		return false
 	}
 	return true
@@ -326,7 +328,7 @@ func (p *gfParser) statement() (*gfStmt, error) {
 		if err == nil {
 			s.name, err = p.name()
 		}
-	case "expect", "assert", "return":
+	case "expect", "assert", "return", "requires", "ensures":
 		if s.kind == "assert" {
 			s.kind = "expect"
 		}
@@ -473,6 +475,12 @@ func (p *gfParser) typedSignature(s *gfStmt) error {
 }
 
 func (p *gfParser) scalarType() (int, error) {
+	list := p.take("list")
+	if list {
+		if err := p.need("of"); err != nil {
+			return 0, err
+		}
+	}
 	var typ int
 	switch strings.ToLower(p.peek().text) {
 	case "whole":
@@ -487,6 +495,9 @@ func (p *gfParser) scalarType() (int, error) {
 		return 0, p.fail("expected scalar type: whole, decimal, text, or boolean")
 	}
 	p.at++
+	if list {
+		typ = gfListType(typ)
+	}
 	return typ, nil
 }
 func (p *gfParser) ifStatement(s *gfStmt) (*gfStmt, error) {
@@ -633,6 +644,23 @@ func (p *gfParser) expression(min int) (*gfExpr, error) {
 		if err = p.need(")"); err != nil {
 			return nil, err
 		}
+	case start.text == "[":
+		e.op = "list"
+		if !p.take("]") {
+			for {
+				item, err := p.expression(1)
+				if err != nil {
+					return nil, err
+				}
+				e.args = append(e.args, item)
+				if !p.take(",") {
+					if err := p.need("]"); err != nil {
+						return nil, err
+					}
+					break
+				}
+			}
+		}
 	case start.text == "-" || start.text == "+" || start.text == "!" || strings.EqualFold(start.text, "not"):
 		op := start.text
 		if strings.EqualFold(op, "not") {
@@ -691,6 +719,18 @@ func (p *gfParser) expression(min int) (*gfExpr, error) {
 	}
 	p.nodes++
 	for {
+		if p.take("[") {
+			index, err := p.expression(1)
+			if err != nil {
+				return nil, err
+			}
+			if err := p.need("]"); err != nil {
+				return nil, err
+			}
+			e = &gfExpr{op: "index", args: []*gfExpr{e, index}, line: start.line}
+			p.nodes++
+			continue
+		}
 		if p.matches([]string{"is", "even"}) || p.matches([]string{"is", "odd"}) || p.matches([]string{"is", "empty"}) {
 			op := strings.ToLower(p.tokens[p.at+1].text)
 			p.at += 2

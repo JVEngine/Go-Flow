@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/iTasks/Go-Flow/ai"
 )
 
 func TestCompileCommand(t *testing.T) {
@@ -239,5 +241,102 @@ func TestGenerateCanonicalValidation(t *testing.T) {
 				t.Fatal(stdout.String())
 			}
 		})
+	}
+}
+
+func TestGenerateReadableGFlow(t *testing.T) {
+	source := "var answer = 40\nincrease answer by 2\nsay answer"
+	for _, tc := range []struct {
+		name string
+		args []string
+		run  []string
+	}{
+		{
+			name: "selected by extension",
+			args: []string{"-o", filepath.Join(t.TempDir(), "generated.gflow")},
+		},
+		{
+			name: "selected explicitly",
+			args: []string{"-language", "gflow", "-o", filepath.Join(t.TempDir(), "generated.flow")},
+			run:  []string{"-language", "gflow"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body struct {
+					Messages []struct {
+						Role    string `json:"role"`
+						Content string `json:"content"`
+					} `json:"messages"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Error(err)
+					return
+				}
+				if len(body.Messages) != 2 || body.Messages[0].Role != "system" ||
+					body.Messages[0].Content != ai.GFlowSystemInstruction ||
+					body.Messages[1].Content != "generate a mutable total" {
+					t.Errorf("unexpected generation instructions: %+v", body.Messages)
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []any{map[string]any{
+						"message":       map[string]string{"content": source},
+						"finish_reason": "stop",
+					}},
+				})
+			}))
+			defer server.Close()
+			path := tc.args[len(tc.args)-1]
+			args := append([]string{"generate", "-endpoint", server.URL, "-model", "test",
+				"-prompt", "generate a mutable total"}, tc.args...)
+			var stdout, stderr bytes.Buffer
+			if err := command(context.Background(), args, nil, &stdout, &stderr); err != nil {
+				t.Fatal(stderr.String(), err)
+			}
+			runArgs := append([]string{"run"}, tc.run...)
+			runArgs = append(runArgs, path)
+			if err := command(context.Background(), runArgs, nil, &stdout, &stderr); err != nil {
+				t.Fatal(stderr.String(), err)
+			}
+			if stdout.String() != "42\n" {
+				t.Fatalf("got %q", stdout.String())
+			}
+		})
+	}
+}
+
+func TestGenerateLegacyFlowRemainsDefault(t *testing.T) {
+	source := `say uint64(18446744073709551615)`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+			return
+		}
+		if len(body.Messages) != 2 || body.Messages[0].Content != ai.SystemInstruction {
+			t.Errorf("legacy generation used different instructions: %+v", body.Messages)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{
+			"message": map[string]string{"content": source},
+		}}})
+	}))
+	defer server.Close()
+	path := filepath.Join(t.TempDir(), "generated.flow")
+	var stdout, stderr bytes.Buffer
+	args := []string{"generate", "-endpoint", server.URL, "-model", "test",
+		"-prompt", "generate a wide integer", "-o", path}
+	if err := command(context.Background(), args, nil, &stdout, &stderr); err != nil {
+		t.Fatal(stderr.String(), err)
+	}
+	if err := command(context.Background(), []string{"run", path}, nil, &stdout, &stderr); err != nil {
+		t.Fatal(stderr.String(), err)
+	}
+	if stdout.String() != "18446744073709551615\n" {
+		t.Fatalf("got %q", stdout.String())
 	}
 }

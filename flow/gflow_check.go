@@ -13,9 +13,30 @@ const (
 	gfText
 	gfBool
 	gfVoid
+	gfIntList
+	gfFloatList
+	gfTextList
+	gfBoolList
 	gfScalar  = gfInt | gfFloat | gfText | gfBool
+	gfList    = gfIntList | gfFloatList | gfTextList | gfBoolList
+	gfValue   = gfScalar | gfList
 	gfNumeric = gfInt | gfFloat
 )
+
+func gfListType(scalar int) int {
+	switch scalar {
+	case gfInt:
+		return gfIntList
+	case gfFloat:
+		return gfFloatList
+	case gfText:
+		return gfTextList
+	case gfBool:
+		return gfBoolList
+	default:
+		return 0
+	}
+}
 
 type gfType struct {
 	mask int
@@ -31,6 +52,8 @@ type gfFunction struct {
 	params       []*gfBinding
 	result       *gfType
 	body         []*gfStmt
+	requires     []*gfExpr
+	ensures      []*gfExpr
 	scope        *gfScope
 	returns      bool
 	host         bool
@@ -50,6 +73,7 @@ type gfChecker struct {
 	constraints []gfConstraint
 	functions   map[string]*gfFunction
 	ordered     []*gfFunction
+	program     []*gfStmt
 	main        *gfScope
 	next        int
 }
@@ -64,7 +88,9 @@ func (c *gfChecker) constraint(line int, ts []*gfType, allowed ...[]int) {
 }
 func (c *gfChecker) equal(a, b *gfType, line int) {
 	c.constraint(line, []*gfType{a, b}, []int{gfInt, gfInt}, []int{gfFloat, gfFloat},
-		[]int{gfText, gfText}, []int{gfBool, gfBool}, []int{gfVoid, gfVoid})
+		[]int{gfText, gfText}, []int{gfBool, gfBool}, []int{gfVoid, gfVoid},
+		[]int{gfIntList, gfIntList}, []int{gfFloatList, gfFloatList},
+		[]int{gfTextList, gfTextList}, []int{gfBoolList, gfBoolList})
 }
 func (c *gfChecker) restrict(t *gfType, mask, line int) {
 	c.equal(t, c.newType(mask, line), line)
@@ -76,7 +102,7 @@ func (c *gfChecker) declare(scope *gfScope, name string, mutable bool, line int)
 	if scope.names[name] != nil || c.functions[name] != nil {
 		return nil, gfError(line, "duplicate name %q", name)
 	}
-	b := &gfBinding{name: name, goName: fmt.Sprintf("gfV%d", c.next), typ: c.newType(gfScalar, line), mutable: mutable}
+	b := &gfBinding{name: name, goName: fmt.Sprintf("gfV%d", c.next), typ: c.newType(gfValue, line), mutable: mutable}
 	c.next++
 	scope.names[name] = b
 	scope.bindings = append(scope.bindings, b)
@@ -92,7 +118,7 @@ func gfHasReturn(body []*gfStmt) bool {
 	return false
 }
 func gfCheck(body []*gfStmt) (*gfChecker, error) {
-	c := &gfChecker{functions: map[string]*gfFunction{}, main: gfNewScope()}
+	c := &gfChecker{functions: map[string]*gfFunction{}, program: body, main: gfNewScope()}
 	for i, s := range body {
 		if s.kind == "flow" {
 			if i != 0 || s.name == "" {
@@ -106,7 +132,7 @@ func gfCheck(body []*gfStmt) (*gfChecker, error) {
 			return nil, gfError(s.line, "duplicate function %q", s.name)
 		}
 		f := &gfFunction{name: s.name, goName: fmt.Sprintf("gfF%d", len(c.ordered)), body: s.body, scope: gfNewScope(), returns: s.kind == "host" || gfHasReturn(s.body), host: s.kind == "host", exported: s.exported}
-		mask := gfScalar
+		mask := gfValue
 		if !f.returns {
 			mask = gfVoid
 		}
@@ -134,6 +160,14 @@ func gfCheck(body []*gfStmt) (*gfChecker, error) {
 			s.function.params = append(s.function.params, b)
 		}
 	}
+	for _, f := range c.ordered {
+		if f.host {
+			continue
+		}
+		if err := c.contracts(f); err != nil {
+			return nil, err
+		}
+	}
 	if _, _, err := c.statements(body, c.main, map[*gfBinding]bool{}, nil, 0, true); err != nil {
 		return nil, err
 	}
@@ -158,6 +192,75 @@ func gfCheck(body []*gfStmt) (*gfChecker, error) {
 	}
 	return c, nil
 }
+
+func (c *gfChecker) contracts(fn *gfFunction) error {
+	ensureSeen := false
+	for len(fn.body) > 0 && (fn.body[0].kind == "requires" || fn.body[0].kind == "ensures") {
+		clause := fn.body[0]
+		fn.body = fn.body[1:]
+		if clause.kind == "requires" && ensureSeen {
+			return gfError(clause.line, "requires clauses must precede ensures clauses")
+		}
+		if clause.kind == "ensures" {
+			ensureSeen = true
+			fn.ensures = append(fn.ensures, clause.exprs[0])
+		} else {
+			fn.requires = append(fn.requires, clause.exprs[0])
+		}
+	}
+	init := map[*gfBinding]bool{}
+	for _, parameter := range fn.params {
+		init[parameter] = true
+	}
+	for _, condition := range fn.requires {
+		if err := c.expression(condition, fn.scope, init); err != nil {
+			return err
+		}
+		if err := gfCheckContractPurity(condition); err != nil {
+			return err
+		}
+		c.restrict(condition.typ, gfBool, condition.line)
+	}
+	if len(fn.ensures) == 0 {
+		return nil
+	}
+	if !fn.returns {
+		return gfError(fn.result.line, "ensures clauses require a function that returns a value")
+	}
+	if fn.scope.names["result"] != nil {
+		return gfError(fn.result.line, "parameter \"result\" conflicts with the ensures result binding")
+	}
+	result := &gfBinding{name: "result", goName: "gfContractResult", typ: fn.result}
+	ensureScope := gfNewScope()
+	for name, binding := range fn.scope.names {
+		ensureScope.names[name] = binding
+	}
+	ensureScope.names["result"] = result
+	init[result] = true
+	for _, condition := range fn.ensures {
+		if err := c.expression(condition, ensureScope, init); err != nil {
+			return err
+		}
+		if err := gfCheckContractPurity(condition); err != nil {
+			return err
+		}
+		c.restrict(condition.typ, gfBool, condition.line)
+	}
+	return nil
+}
+
+func gfCheckContractPurity(expression *gfExpr) error {
+	if expression.op == "call" {
+		return gfError(expression.line, "function calls are not allowed in contracts")
+	}
+	for _, argument := range expression.args {
+		if err := gfCheckContractPurity(argument); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func gfCopyInit(in map[*gfBinding]bool) map[*gfBinding]bool {
 	out := map[*gfBinding]bool{}
 	for b, v := range in {
@@ -176,6 +279,8 @@ func (c *gfChecker) statements(body []*gfStmt, scope *gfScope, init map[*gfBindi
 			if !top {
 				return nil, false, gfError(s.line, "headers and function definitions are only allowed at program level")
 			}
+		case "requires", "ensures":
+			return nil, false, gfError(s.line, "function contracts must appear at the start of a function body")
 		case "let", "var", "const":
 			if err := c.expression(s.exprs[0], scope, init); err != nil {
 				return nil, false, err
@@ -238,8 +343,10 @@ func (c *gfChecker) statements(body []*gfStmt, scope *gfScope, init map[*gfBindi
 				if err := c.expression(e, scope, init); err != nil {
 					return nil, false, err
 				}
-				if s.kind != "call" {
+				if s.kind == "say" || s.kind == "expect" {
 					c.restrict(e.typ, gfScalar, s.line)
+				} else if s.kind == "return" {
+					c.restrict(e.typ, gfValue, s.line)
 				}
 			}
 			switch s.kind {
@@ -309,7 +416,7 @@ func (c *gfChecker) expression(e *gfExpr, scope *gfScope, init map[*gfBinding]bo
 	if e.typ != nil {
 		return nil
 	}
-	e.typ = c.newType(gfScalar, e.line)
+	e.typ = c.newType(gfValue, e.line)
 	for _, arg := range e.args {
 		if err := c.expression(arg, scope, init); err != nil {
 			return err
@@ -346,6 +453,19 @@ func (c *gfChecker) expression(e *gfExpr, scope *gfScope, init map[*gfBinding]bo
 		}
 	case "bool":
 		e.typ.mask = gfBool
+	case "list":
+		e.typ.mask = gfList
+		for _, element := range e.args {
+			c.constraint(e.line, []*gfType{e.typ, element.typ},
+				[]int{gfIntList, gfInt}, []int{gfFloatList, gfFloat},
+				[]int{gfTextList, gfText}, []int{gfBoolList, gfBool})
+		}
+	case "index":
+		e.typ.mask = gfScalar
+		c.restrict(e.args[1].typ, gfInt, e.line)
+		c.constraint(e.line, []*gfType{e.args[0].typ, e.typ},
+			[]int{gfIntList, gfInt}, []int{gfFloatList, gfFloat},
+			[]int{gfTextList, gfText}, []int{gfBoolList, gfBool})
 	case "name":
 		b := scope.names[e.value]
 		if b == nil {
@@ -365,7 +485,7 @@ func (c *gfChecker) expression(e *gfExpr, scope *gfScope, init map[*gfBinding]bo
 			return gfError(e.line, "function %q expects %d inputs, got %d", f.name, len(f.params), len(e.args))
 		}
 		e.function = f
-		e.typ.mask = gfScalar | gfVoid
+		e.typ.mask = gfValue | gfVoid
 		c.equal(e.typ, f.result, e.line)
 		for i, a := range e.args {
 			c.equal(a.typ, f.params[i].typ, e.line)
@@ -447,7 +567,7 @@ func (c *gfChecker) solve() error {
 			for i, t := range constraint.types {
 				mask := t.mask & supported[i]
 				if mask == 0 {
-					return gfError(constraint.line, "incompatible types; bindings, parameters and returns require one consistent scalar type")
+					return gfError(constraint.line, "incompatible types; bindings, parameters and returns require one consistent type")
 				}
 				if mask != t.mask {
 					t.mask = mask
@@ -461,7 +581,7 @@ func (c *gfChecker) solve() error {
 	}
 	for _, t := range c.types {
 		if t.mask&(t.mask-1) != 0 {
-			return gfError(t.line, "cannot infer a unique scalar type; call functions with concrete, consistent input types")
+			return gfError(t.line, "cannot infer a unique type; call functions with concrete, consistent input types")
 		}
 	}
 	return nil
