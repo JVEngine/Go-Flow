@@ -185,6 +185,27 @@ func TestGFlowVerification(t *testing.T) {
 	}
 }
 
+func TestGFlowPeriodSeparatorsRetainSourceKind(t *testing.T) {
+	source := "say 1.say 2\nsay 3"
+	tokens, err := gfLex(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var separators []gfToken
+	for _, token := range tokens {
+		if token.text == "\n" {
+			separators = append(separators, token)
+		}
+	}
+	if len(separators) != 2 || separators[0].kind != '.' || separators[0].pos != 5 ||
+		separators[1].kind != '\n' || separators[1].line != 1 {
+		t.Fatalf("unexpected sentence separators: %#v", separators)
+	}
+	if _, err := CompileGFlow(source); err != nil {
+		t.Fatalf("existing period-separated sentences must still compile: %v", err)
+	}
+}
+
 func TestGFlowContracts(t *testing.T) {
 	t.Run("conditions on successful return", func(t *testing.T) {
 		binary := gfBuildTestProgram(t, `define positive(value)

@@ -67,7 +67,8 @@ func gfLex(source string) ([]gfToken, error) {
 			}
 			continue
 		case c == '\n' || c == '.':
-			out = append(out, gfToken{text: "\n", line: line, pos: i})
+			// Preserve the original separator for future field-access parsing.
+			out = append(out, gfToken{text: "\n", line: line, pos: i, kind: c})
 			if c == '\n' {
 				line++
 			}
