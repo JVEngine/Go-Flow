@@ -206,6 +206,107 @@ func TestGFlowPeriodSeparatorsRetainSourceKind(t *testing.T) {
 	}
 }
 
+func TestGFlowRecordDeclarationParsing(t *testing.T) {
+	source := "record Person\n  name: text\n  age: whole\n  score: decimal\n  active: boolean\nend\n"
+	tokens, err := gfLex(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &gfParser{tokens: tokens}
+	body, err := p.block(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(body) != 1 || body[0].kind != "record" || body[0].name != "Person" {
+		t.Fatalf("unexpected declaration: %#v", body)
+	}
+	want := []gfRecordField{
+		{name: "name", typ: gfText, line: 2},
+		{name: "age", typ: gfInt, line: 3},
+		{name: "score", typ: gfFloat, line: 4},
+		{name: "active", typ: gfBool, line: 5},
+	}
+	fields := body[0].fields
+	if len(fields) != len(want) {
+		t.Fatalf("got fields %#v, want %#v", fields, want)
+	}
+	for i := range want {
+		if fields[i] != want[i] {
+			t.Errorf("field %d: got %#v, want %#v", i, fields[i], want[i])
+		}
+	}
+	for _, compile := range []func(string) error{
+		func(s string) error { _, err := CompileGFlow(s); return err },
+		func(s string) error { _, err := CompileGFlowLibrary(s, "records"); return err },
+		func(s string) error { _, err := InspectGFlowLibrary(s); return err },
+	} {
+		if err := compile(source); err == nil || !strings.Contains(err.Error(), "record declarations are not yet supported") {
+			t.Errorf("record must remain unsupported: %v", err)
+		}
+	}
+}
+
+func TestGFlowRecordDeclarationErrors(t *testing.T) {
+	for _, tt := range []struct {
+		name, source, want string
+	}{
+		{"duplicate", "record Person\nname: text\nname: whole\nend", `line 3: duplicate record field "name"`},
+		{"missing colon", "record Person\nname text\nend", `expected ":"`},
+		{"unknown type", "record Person\nname: Person\nend", "expected scalar type"},
+		{"list field", "record Person\nnames: list of text\nend", "record fields require a scalar type"},
+		{"missing end", "record Person\nname: text", `expected "end"`},
+		{"missing separator", "record Person name: text\nend", "put each sentence on its own line"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := CompileGFlow(tt.source)
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("got error %v, want %q", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestGFlowRecordDeclarationBoundaries(t *testing.T) {
+	tokens, err := gfLex("record Person. name: text. end. say 1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &gfParser{tokens: tokens}
+	body, err := p.block(true)
+	if err != nil || len(body) != 2 || len(body[0].fields) != 1 || body[0].fields[0].name != "name" || body[1].kind != "say" {
+		t.Fatalf("period-separated declaration: %#v, %v", body, err)
+	}
+	p = &gfParser{tokens: tokens, nodes: 9999}
+	if _, err := p.block(true); err == nil || !strings.Contains(err.Error(), "complexity exceeds the budget") {
+		t.Fatalf("record fields must count toward the node budget: %v", err)
+	}
+	for _, source := range []string{
+		"define f()\nrecord Person\nname: text\nend\nend",
+		"export define F() returns whole\nrecord Person\nname: text\nend\nreturn 1\nend",
+	} {
+		var err error
+		if strings.HasPrefix(source, "export") {
+			_, err = CompileGFlowLibrary(source, "records")
+		} else {
+			_, err = CompileGFlow(source)
+		}
+		if err == nil || !strings.Contains(err.Error(), "record declarations are not yet supported") {
+			t.Errorf("nested record must remain unsupported: %v", err)
+		}
+	}
+}
+
+func TestGFlowRecordNameRemainsAvailable(t *testing.T) {
+	for _, source := range []string{
+		"let record be 1\nrecord = 2\nsay record",
+		"define record()\n  say 1\nend\nrecord()",
+	} {
+		if _, err := CompileGFlow(source); err != nil {
+			t.Errorf("existing use of record must still compile: %v", err)
+		}
+	}
+}
+
 func TestGFlowContracts(t *testing.T) {
 	t.Run("conditions on successful return", func(t *testing.T) {
 		binary := gfBuildTestProgram(t, `define positive(value)

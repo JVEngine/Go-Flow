@@ -24,6 +24,12 @@ type gfExpr struct {
 	function  *gfFunction
 }
 
+type gfRecordField struct {
+	name string
+	typ  int
+	line int
+}
+
 type gfStmt struct {
 	kind, name  string
 	line        int
@@ -34,6 +40,7 @@ type gfStmt struct {
 	params      []string
 	paramTypes  []int
 	resultType  int
+	fields      []gfRecordField
 	exported    bool
 	binding     *gfBinding
 	function    *gfFunction
@@ -270,6 +277,10 @@ func (p *gfParser) statement() (*gfStmt, error) {
 		}
 		return s, err
 	}
+	if s.kind == "record" && p.peek().kind == 'w' {
+		err = p.recordDeclaration(s)
+		return s, err
+	}
 	switch s.kind {
 	case "flow":
 		if p.peek().kind != 's' {
@@ -428,6 +439,48 @@ func (p *gfParser) statement() (*gfStmt, error) {
 		}
 	}
 	return s, err
+}
+
+func (p *gfParser) recordDeclaration(s *gfStmt) error {
+	var err error
+	s.name, err = p.name()
+	if err != nil {
+		return err
+	}
+	if err = p.sentenceEnd(); err != nil {
+		return err
+	}
+	seen := map[string]bool{}
+	for !p.is("") && !p.is("end") {
+		line := p.peek().line
+		name, err := p.name()
+		if err != nil {
+			return err
+		}
+		if seen[name] {
+			return gfError(line, "duplicate record field %q", name)
+		}
+		seen[name] = true
+		if err = p.need(":"); err != nil {
+			return err
+		}
+		typ, err := p.scalarType()
+		if err != nil {
+			return err
+		}
+		if typ&gfScalar == 0 {
+			return gfError(line, "record fields require a scalar type")
+		}
+		p.nodes++
+		if p.nodes > 10000 {
+			return p.fail("statement complexity exceeds the budget")
+		}
+		s.fields = append(s.fields, gfRecordField{name: name, typ: typ, line: line})
+		if err = p.sentenceEnd(); err != nil {
+			return err
+		}
+	}
+	return p.need("end")
 }
 
 func (p *gfParser) typedSignature(s *gfStmt) error {

@@ -275,6 +275,8 @@ func (c *gfChecker) statements(body []*gfStmt, scope *gfScope, init map[*gfBindi
 			return nil, false, gfError(s.line, "unreachable sentence")
 		}
 		switch s.kind {
+		case "record":
+			return nil, false, gfError(s.line, "record declarations are not yet supported")
 		case "flow", "define", "host":
 			if !top {
 				return nil, false, gfError(s.line, "headers and function definitions are only allowed at program level")

@@ -217,6 +217,10 @@ func analyzeGFlow(source string, library bool) (*gfChecker, error) {
 	if library {
 		exports := 0
 		for _, s := range body {
+			if s.kind == "record" {
+				err := gfError(s.line, "record declarations are not yet supported")
+				return nil, gfWrapDiagnosticError("gflow.validate", err)
+			}
 			if s.kind != "flow" && s.kind != "define" && s.kind != "host" {
 				err := gfError(s.line, "library top level only permits function and host declarations")
 				return nil, gfWrapDiagnosticError("gflow.validate", err)
