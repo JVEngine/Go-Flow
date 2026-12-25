@@ -102,12 +102,12 @@ func gfLineRange(source string, targetLine int) (GFlowSourceRange, bool) {
 // Go keywords are sentence aliases, never native Go. Compilation checks syntax,
 // definite initialization, function contracts and types without executing the program.
 //
-// Bindings and function signatures have one inferred scalar or list type. Functions
+// Bindings and function signatures have one inferred scalar, list, or record type. Functions
 // accept parameters but do not capture program bindings. Whole arithmetic is
 // checked int64; division has float64 results, including exact quotients.
 // Exact whole quotients that lose precision in float64 fail rather than round.
-// Records, intents, native interop and concurrency are not supported in this
-// standalone mode. CompileGFlowLibrary provides explicit host bindings.
+// Intents, native interop and concurrency are not supported in this standalone
+// mode. CompileGFlowLibrary provides explicit host bindings.
 // Compile and Parse retain their separate, legacy pure-language semantics.
 func CompileGFlow(source string) (string, error) {
 	return compileGFlow(source, "", false)
@@ -217,12 +217,12 @@ func analyzeGFlow(source string, library bool) (*gfChecker, error) {
 	if library {
 		exports := 0
 		for _, s := range body {
-			if s.kind == "record" {
-				err := gfError(s.line, "record declarations are not yet supported")
+			if s.kind != "flow" && s.kind != "define" && s.kind != "host" && s.kind != "record" {
+				err := gfError(s.line, "library top level only permits function and host declarations")
 				return nil, gfWrapDiagnosticError("gflow.validate", err)
 			}
-			if s.kind != "flow" && s.kind != "define" && s.kind != "host" {
-				err := gfError(s.line, "library top level only permits function and host declarations")
+			if s.kind == "record" && s.name == "Bindings" {
+				err := gfError(s.line, "record name %q is reserved for host bindings", s.name)
 				return nil, gfWrapDiagnosticError("gflow.validate", err)
 			}
 			if s.exported {
@@ -259,6 +259,7 @@ func compileGFlow(source, packageName string, library bool) (string, error) {
 	} else {
 		g.out.WriteString(gfRuntimeSource)
 	}
+	g.recordTypes(checked, library)
 	for _, f := range checked.ordered {
 		fmt.Fprintf(&g.out, "\nfunc %s(gfState *gfRuntime", f.goName)
 		for _, b := range f.params {
@@ -364,6 +365,42 @@ func (g *gfGenerator) libraryRuntime(packageName string, checked *gfChecker) {
 	g.out.WriteString("}\n")
 }
 
+func (g *gfGenerator) recordTypes(checked *gfChecker, library bool) {
+	for _, record := range checked.recordOrder {
+		fmt.Fprintf(&g.out, "\ntype %s struct {\n", record.goName)
+		for _, field := range record.ordered {
+			fmt.Fprintf(&g.out, "%s %s\n", field.goName, gfTypeName(&gfType{mask: field.typ}))
+		}
+		g.out.WriteString("}\n")
+	}
+	if !library {
+		return
+	}
+	for _, record := range checked.recordOrder {
+		fmt.Fprintf(&g.out, "\nfunc gfValidateRecord%s(line int, value %s) %s {\n", record.goName, record.goName, record.goName)
+		hasText := false
+		for _, field := range record.ordered {
+			if field.typ == gfText {
+				hasText = true
+				break
+			}
+		}
+		if hasText {
+			g.out.WriteString("gfTextBytes := 0\n")
+		}
+		for _, field := range record.ordered {
+			switch field.typ {
+			case gfText:
+				fmt.Fprintf(&g.out, "if len(value.%s) > (1<<20)-gfTextBytes { gfAbort(line, \"record text exceeds the 1 MiB limit\") }\ngfTextBytes += len(value.%s)\n", field.goName, field.goName)
+				fmt.Fprintf(&g.out, "value.%s = gfTextJoin(line, value.%s)\n", field.goName, field.goName)
+			case gfFloat:
+				fmt.Fprintf(&g.out, "value.%s = gfFinite(line, value.%s)\n", field.goName, field.goName)
+			}
+		}
+		g.out.WriteString("return value\n}\n")
+	}
+}
+
 func gfLibraryValue(t *gfType, value string, line int) string {
 	switch t.mask {
 	case gfIntList, gfFloatList, gfTextList, gfBoolList:
@@ -372,6 +409,8 @@ func gfLibraryValue(t *gfType, value string, line int) string {
 		return fmt.Sprintf("gfTextJoin(%d, %s)", line, value)
 	case gfFloat:
 		return fmt.Sprintf("gfFinite(%d, %s)", line, value)
+	case gfRecord:
+		return fmt.Sprintf("gfValidateRecord%s(%d, %s)", t.record.goName, line, value)
 	default:
 		return value
 	}
@@ -408,9 +447,7 @@ func (g *gfGenerator) exportFunction(f *gfFunction) {
 	}
 	call.WriteString(")")
 	value := call.String()
-	if f.result.mask&gfList != 0 {
-		value = gfLibraryValue(f.result, value, f.result.line)
-	}
+	value = gfLibraryValue(f.result, value, f.result.line)
 	fmt.Fprintf(&g.out, "return %s, nil\n}\n", value)
 }
 
@@ -440,6 +477,8 @@ func gfTypeName(t *gfType) string {
 		return "[]string"
 	case gfBoolList:
 		return "[]bool"
+	case gfRecord:
+		return t.record.goName
 	}
 	return ""
 }
@@ -464,6 +503,8 @@ func gfLanguageTypeName(t *gfType) string {
 		return "list of text"
 	case gfBoolList:
 		return "list of boolean"
+	case gfRecord:
+		return t.record.name
 	}
 	return ""
 }
@@ -476,6 +517,8 @@ func gfZero(t *gfType) string {
 		return `""`
 	case gfBool:
 		return "false"
+	case gfRecord:
+		return t.record.goName + "{}"
 	}
 	return "0"
 }
@@ -491,7 +534,7 @@ func (g *gfGenerator) statements(body []*gfStmt, ensures []*gfExpr) {
 	for _, s := range body {
 		line := strconv.Itoa(s.line)
 		switch s.kind {
-		case "flow", "define":
+		case "flow", "define", "record":
 		case "let", "var", "const", "set", "increase", "decrease":
 			fmt.Fprintf(&g.out, "%s = %s\n", s.binding.goName, g.expression(s.exprs[0]))
 		case "say":
@@ -572,6 +615,14 @@ func (g *gfGenerator) expression(e *gfExpr) string {
 		return literal.String()
 	case "index":
 		return "gfIndex(" + line + ", " + args[0] + ", " + args[1] + ")"
+	case "field":
+		return args[0] + "." + e.field.goName
+	case "construct":
+		var fields []string
+		for i, name := range e.names {
+			fields = append(fields, e.typ.record.fields[name].goName+": "+args[i])
+		}
+		return e.typ.record.goName + "{" + strings.Join(fields, ", ") + "}"
 	case "name":
 		return e.binding.goName
 	case "call":

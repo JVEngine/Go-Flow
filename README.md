@@ -8,8 +8,8 @@ explicitly.
 The canonical source extension is `.gflow`. The readable-language milestone
 follows the `say`, `let`, `if`, `repeat`, `define`, and `ask` subset of the local
 JVM-Flow language reference, with Go-keyword aliases. It is not a full JFlow
-implementation: intents, lock files, concurrency, records, and general package
-imports in the new language remain future work.
+implementation: intents, lock files, concurrency, and general package imports
+in the new language remain future work.
 
 ## Quick start
 
@@ -86,6 +86,7 @@ selects the legacy compiler explicitly, independently of the extension.
 | Loop control | `stop`/`break`, `skip`/`continue` |
 | Function | `define f with a and b` or `func f(a, b)` ... `end` |
 | List | `[1, 2, 3]`, `values[0]` (zero-based indexing) |
+| Record | `record Person` ... `end`, `Person(name: "Ada")`, `person.name` |
 | Call and return | `f(a, b)`, `call f with a and b`; `return expression`/`give back expression` |
 | Assertion | `expect condition` or `assert condition` |
 | Function contracts | Leading `requires condition` and `ensures condition` clauses inside a function |
@@ -98,7 +99,8 @@ Go builtin calls (`len` and scalar conversions) and bitwise operators remain
 available only through the legacy compiler, selected with `-language flow`.
 
 Bindings, parameters, and returns each have one inferred type: `int64`,
-`float64`, `string`, `bool`, or a homogeneous list of one of those types.
+`float64`, `string`, `bool`, a homogeneous list of one of those types, or a
+named record type.
 Assignments cannot change a binding's type, and calls cannot specialize a
 function to multiple signatures.
 Functions may recurse but do not capture program bindings. Returning functions
@@ -134,6 +136,27 @@ elements of the same scalar type; nested lists are not supported. An empty
 literal `[]` requires a context that determines its element type, such as a
 typed library return. List equality, direct list output, and list concatenation
 are not supported in this milestone.
+
+Records are named immutable values with scalar fields:
+
+```text
+record Person
+  name: text
+  age: whole
+end
+
+let person be Person(name: "Ada", age: 37)
+say person.name, person.age
+```
+
+Record type names begin with an uppercase letter. Fields are `whole`, `decimal`,
+`text`, or `boolean`; nested records and record lists are not supported.
+Constructors require every field exactly once by name, in any order. Field access
+uses an immediately adjacent dot and identifier (`person.name`); use whitespace
+around sentence-separating periods where they could be confused with field
+access. Record fields cannot be assigned individually; replacing a mutable
+binding replaces the whole value. Records use nominal types, so distinct record
+declarations are incompatible even when their fields match.
 
 Whole-number overflow fails rather than wrapping. Division returns `float64`,
 including exact integer quotients; exact quotients that cannot be represented
@@ -437,8 +460,8 @@ for _, signature := range signatures {
 ```
 
 Signatures are returned in source order. Parameter and result types use the
-language names `whole`, `decimal`, `text`, `boolean`, and `list of` those
-types; `void` marks a function with no return value. `Exported` identifies
+language names `whole`, `decimal`, `text`, `boolean`, `list of` those types, or
+the declared record name; `void` marks a function with no return value. `Exported` identifies
 public Go functions and `Host` identifies required Go bindings.
 
 For a complete runnable example from the repository root:
@@ -455,19 +478,23 @@ are never overwritten.
 
 Library signatures use `whole` (`int64`), `decimal` (`float64`), `text`
 (`string`), and `boolean` (`bool`). `list of whole`, `list of decimal`,
-`list of text`, and `list of boolean` map to Go slices of those types. Lists are
-copied and validated at each host or export boundary; Go callers must not mutate
-a slice concurrently while the call is copying it. Exported and host function
-names must start with an uppercase letter. Every export receives a non-nil `context.Context`
-and a `Bindings` value and returns its result plus `error`. Missing host
-bindings, host errors, runtime failures, and cancellation are returned to Go;
-wrapped host errors support `errors.Is`. Each call has independent execution
-budgets. Text and decimal values crossing the boundary are checked against the
-language's text and finite-number limits.
+`list of text`, and `list of boolean` map to Go slices of those types. Named
+record types map to Go structs; language field names are exported by uppercasing
+their first character. Records and lists are copied and validated at each host
+or export boundary; Go callers must not mutate a slice concurrently while the
+call is copying it. Record fields are scalar and record values are passed by
+value. Text across a record's fields is limited to 1 MiB combined, and decimal
+fields must be finite. Exported and host function names must start with an
+uppercase letter. Every export receives a non-nil `context.Context` and a
+`Bindings` value and returns its result plus `error`. Missing host bindings,
+host errors, runtime failures, and cancellation are returned to Go; wrapped
+host errors support `errors.Is`. Each call has independent execution budgets.
+Text and decimal values crossing the boundary are checked against the language's
+text and finite-number limits.
 
-Library top level permits only an optional flow header, functions, and host
-declarations. `say` and `ask` are unavailable in library functions; provide
-explicit host bindings for I/O instead. Cancellation is cooperative: GFlow
+Library top level permits an optional flow header, record declarations,
+functions, and host declarations. `say` and `ask` are unavailable in library
+functions; provide explicit host bindings for I/O instead. Cancellation is cooperative: GFlow
 checks the context at function and loop steps and around host calls, but cannot
 interrupt a host function that ignores its context. Host functions are trusted
 Go code, not sandboxed. Standalone `CompileGFlow`, CLI execution, legacy
@@ -485,17 +512,17 @@ Go-Flow aims to let AI tools translate flexible intent into a small, verifiable
 language that interoperates directly with Go. The compiler must not silently
 guess ambiguous semantics or call an AI provider.
 
-1. **Go integration:** generate importable packages with typed scalar and list
-   exports and explicit host bindings; richer types and effect handling remain
-   future work.
+1. **Go integration:** generate importable packages with typed scalar, list, and
+   named-record exports and explicit host bindings; richer types and effect
+   handling remain future work.
 2. **AI tooling:** readable-language generation, verified machine-readable
    library signatures, and structured GFlow compiler diagnostics with source
    ranges are available.
 3. **Contracts:** optional pure `requires`/`ensures` conditions are checked at
    function entry and on every return.
-4. **Data and composition:** homogeneous immutable scalar lists and Go slice
-   mappings are available; records, modules, and capability discovery remain
-   future work.
+4. **Data and composition:** homogeneous immutable scalar lists, named scalar
+   records, and their Go mappings are available; modules and capability
+   discovery remain future work.
 
 ## Development
 

@@ -18,32 +18,36 @@ type gfToken struct {
 type gfExpr struct {
 	op, value string
 	args      []*gfExpr
+	names     []string
 	line      int
 	typ       *gfType
 	binding   *gfBinding
 	function  *gfFunction
+	field     *gfRecordField
 }
 
 type gfRecordField struct {
-	name string
-	typ  int
-	line int
+	name, goName string
+	typ          int
+	line         int
 }
 
 type gfStmt struct {
-	kind, name  string
-	line        int
-	exprs       []*gfExpr
-	body, other []*gfStmt
-	requires    []*gfExpr
-	ensures     []*gfExpr
-	params      []string
-	paramTypes  []int
-	resultType  int
-	fields      []gfRecordField
-	exported    bool
-	binding     *gfBinding
-	function    *gfFunction
+	kind, name     string
+	line           int
+	exprs          []*gfExpr
+	body, other    []*gfStmt
+	requires       []*gfExpr
+	ensures        []*gfExpr
+	params         []string
+	paramTypes     []int
+	paramTypeNames []string
+	resultType     int
+	resultTypeName string
+	fields         []gfRecordField
+	exported       bool
+	binding        *gfBinding
+	function       *gfFunction
 }
 
 type gfParser struct {
@@ -464,11 +468,11 @@ func (p *gfParser) recordDeclaration(s *gfStmt) error {
 		if err = p.need(":"); err != nil {
 			return err
 		}
-		typ, err := p.scalarType()
+		typ, typeName, err := p.scalarType()
 		if err != nil {
 			return err
 		}
-		if typ&gfScalar == 0 {
+		if typ&gfScalar == 0 || typeName != "" {
 			return gfError(line, "record fields require a scalar type")
 		}
 		p.nodes++
@@ -504,12 +508,13 @@ func (p *gfParser) typedSignature(s *gfStmt) error {
 			if err = p.need(":"); err != nil {
 				return err
 			}
-			typ, err := p.scalarType()
+			typ, typeName, err := p.scalarType()
 			if err != nil {
 				return err
 			}
 			s.params = append(s.params, name)
 			s.paramTypes = append(s.paramTypes, typ)
+			s.paramTypeNames = append(s.paramTypeNames, typeName)
 			if len(s.params) > 64 {
 				return p.fail("function has more than 64 parameters")
 			}
@@ -524,18 +529,19 @@ func (p *gfParser) typedSignature(s *gfStmt) error {
 	if err = p.need("returns"); err != nil {
 		return err
 	}
-	s.resultType, err = p.scalarType()
+	s.resultType, s.resultTypeName, err = p.scalarType()
 	return err
 }
 
-func (p *gfParser) scalarType() (int, error) {
+func (p *gfParser) scalarType() (int, string, error) {
 	list := p.take("list")
 	if list {
 		if err := p.need("of"); err != nil {
-			return 0, err
+			return 0, "", err
 		}
 	}
 	var typ int
+	var typeName string
 	switch strings.ToLower(p.peek().text) {
 	case "whole":
 		typ = gfInt
@@ -546,13 +552,16 @@ func (p *gfParser) scalarType() (int, error) {
 	case "boolean":
 		typ = gfBool
 	default:
-		return 0, p.fail("expected scalar type: whole, decimal, text, or boolean")
+		if p.peek().kind != 'w' || !gfValidName(p.peek().text) || list {
+			return 0, "", p.fail("expected scalar type or record type")
+		}
+		typ, typeName = gfRecord, p.peek().text
 	}
 	p.at++
 	if list {
 		typ = gfListType(typ)
 	}
-	return typ, nil
+	return typ, typeName, nil
 }
 func (p *gfParser) ifStatement(s *gfStmt) (*gfStmt, error) {
 	var err error
@@ -753,18 +762,37 @@ func (p *gfParser) expression(min int) (*gfExpr, error) {
 		if p.take("(") {
 			e.op = "call"
 			if !p.take(")") {
+				named := false
 				for {
+					name := ""
+					if p.peek().kind == 'w' && p.at+1 < len(p.tokens) && p.tokens[p.at+1].text == ":" {
+						if !gfValidName(p.peek().text) {
+							return nil, p.fail("invalid record field name %q", p.peek().text)
+						}
+						name = p.peek().text
+						p.at += 2
+						if len(e.args) > 0 && !named {
+							return nil, p.fail("constructor arguments must all be named")
+						}
+						named = true
+					} else if named {
+						return nil, p.fail("constructor arguments must all be named")
+					}
 					arg, err := p.expression(1)
 					if err != nil {
 						return nil, err
 					}
 					e.args = append(e.args, arg)
+					e.names = append(e.names, name)
 					if !p.take(",") {
 						if err := p.need(")"); err != nil {
 							return nil, err
 						}
 						break
 					}
+				}
+				if named {
+					e.op = "construct"
 				}
 			}
 		}
@@ -773,6 +801,20 @@ func (p *gfParser) expression(min int) (*gfExpr, error) {
 	}
 	p.nodes++
 	for {
+		if p.at > 0 && p.at+1 < len(p.tokens) {
+			previous, dot, field := p.tokens[p.at-1], p.peek(), p.tokens[p.at+1]
+			if dot.kind == '.' && previous.kind == 'w' && field.kind == 'w' &&
+				previous.pos+len(previous.text) == dot.pos && dot.pos+1 == field.pos &&
+				gfValidName(field.text) {
+				p.at += 2
+				e = &gfExpr{op: "field", value: field.text, args: []*gfExpr{e}, line: start.line}
+				p.nodes++
+				if p.nodes > 10000 {
+					return nil, p.fail("expression complexity exceeds the budget")
+				}
+				continue
+			}
+		}
 		if p.take("[") {
 			index, err := p.expression(1)
 			if err != nil {

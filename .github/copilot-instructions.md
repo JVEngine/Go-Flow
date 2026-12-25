@@ -86,10 +86,16 @@ README.md contains the language reference, CLI usage, and provider configuration
   `func`/`define`, `else`/`otherwise`, and `for`/`repeat`. Canonical examples
   include both English and Go-keyword spellings. Do not claim full JFlow or
   full Go syntax compatibility; intent resolution, lock files, concurrency,
-  records, and general new-language package imports are not implemented.
+  modules, and general new-language package imports are not implemented.
 - Readable bindings and signatures have one inferred scalar type (`int64`,
   `float64`, `string`, `bool`) or a homogeneous immutable list of a scalar.
-  Lists map to Go slices and are copied and validated at host/export boundaries.
+  Named records also support scalar fields. Record fields are immutable, record
+  types are nominal, and named constructors require every field exactly once.
+  Adjacent `identifier.field` periods mean field access; preserve whitespace
+  when a period is a sentence separator. Library records map to exported Go
+  structs with copied values and text/finite-number validation at host/export
+  boundaries. Lists map to Go slices and are copied and validated at those
+  boundaries.
   `let`/`var` are mutable, `const` is immutable;
   assignments cannot change types. Recursive functions are supported, but
   cannot capture program bindings or have polymorphic signatures. Blocks share

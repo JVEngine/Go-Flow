@@ -235,14 +235,25 @@ func TestGFlowRecordDeclarationParsing(t *testing.T) {
 			t.Errorf("field %d: got %#v, want %#v", i, fields[i], want[i])
 		}
 	}
-	for _, compile := range []func(string) error{
-		func(s string) error { _, err := CompileGFlow(s); return err },
-		func(s string) error { _, err := CompileGFlowLibrary(s, "records"); return err },
-		func(s string) error { _, err := InspectGFlowLibrary(s); return err },
-	} {
-		if err := compile(source); err == nil || !strings.Contains(err.Error(), "record declarations are not yet supported") {
-			t.Errorf("record must remain unsupported: %v", err)
-		}
+	librarySource := source + `export define Name(person: Person) returns text
+  return "ok"
+end
+export define Echo(person: Person) returns Person
+  return person
+end
+`
+	if _, err := CompileGFlow(source); err != nil {
+		t.Errorf("record declarations must compile: %v", err)
+	}
+	if _, err := CompileGFlowLibrary(librarySource, "records"); err != nil {
+		t.Errorf("record signatures must compile in libraries: %v", err)
+	}
+	signatures, err := InspectGFlowLibrary(librarySource)
+	if err != nil {
+		t.Fatalf("inspect record declaration and typed signature: %v", err)
+	}
+	if len(signatures) != 2 || signatures[0].Parameters[0].Type != "Person" || signatures[1].Result != "Person" {
+		t.Fatalf("record signature not preserved: %#v", signatures)
 	}
 }
 
@@ -252,10 +263,11 @@ func TestGFlowRecordDeclarationErrors(t *testing.T) {
 	}{
 		{"duplicate", "record Person\nname: text\nname: whole\nend", `line 3: duplicate record field "name"`},
 		{"missing colon", "record Person\nname text\nend", `expected ":"`},
-		{"unknown type", "record Person\nname: Person\nend", "expected scalar type"},
+		{"unknown type", "record Person\nname: Person\nend", "record fields require a scalar type"},
 		{"list field", "record Person\nnames: list of text\nend", "record fields require a scalar type"},
 		{"missing end", "record Person\nname: text", `expected "end"`},
 		{"missing separator", "record Person name: text\nend", "put each sentence on its own line"},
+		{"Go field collision", "record Person\nname: text\nName: whole\nend", "map to the same Go field"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			_, err := CompileGFlow(tt.source)
@@ -290,9 +302,112 @@ func TestGFlowRecordDeclarationBoundaries(t *testing.T) {
 		} else {
 			_, err = CompileGFlow(source)
 		}
-		if err == nil || !strings.Contains(err.Error(), "record declarations are not yet supported") {
-			t.Errorf("nested record must remain unsupported: %v", err)
+		if err == nil || !strings.Contains(err.Error(), "record declarations are only allowed at program level") {
+			t.Errorf("nested record must be rejected: %v", err)
 		}
+	}
+}
+
+func TestGFlowFieldAccessParsing(t *testing.T) {
+	for _, source := range []struct {
+		input string
+		field string
+	}{
+		{"say person.name", "name"},
+		{"say person.name.age", "age"},
+		{"say (person).name", ""},
+	} {
+		t.Run(source.input, func(t *testing.T) {
+			tokens, err := gfLex(source.input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := &gfParser{tokens: tokens}
+			statement, err := p.statement()
+			if err != nil {
+				t.Fatal(err)
+			}
+			expression := statement.exprs[0]
+			if source.field == "" {
+				if expression.op == "field" {
+					t.Fatalf("field access must require directly adjacent identifiers: %#v", expression)
+				}
+				return
+			}
+			if expression.op != "field" || expression.value != source.field {
+				t.Fatalf("got expression %#v, want field %q", expression, source.field)
+			}
+			compileSource := "let person be 1\n" + source.input
+			if _, err := CompileGFlow(compileSource); err == nil || !strings.Contains(err.Error(), "no compatible record has field") {
+				t.Fatalf("field access on a non-record must be rejected: %v", err)
+			}
+		})
+	}
+}
+
+func TestGFlowRecords(t *testing.T) {
+	source := `record Person
+  name: text
+  age: whole
+  score: decimal
+  active: boolean
+end
+define makePerson(name, age, score, active)
+  return Person(name: name, age: age, score: score, active: active)
+end
+define checkPerson(person)
+  ensures result.name is person.name
+  return person
+end
+let ada be checkPerson(makePerson("Ada", 37, 10.5, true))
+say ada.name, ada.age, ada.score, ada.active
+`
+	binary := gfBuildTestProgram(t, source)
+	output, err := exec.Command(binary).CombinedOutput()
+	if err != nil {
+		t.Fatalf("run record program: %v\n%s", err, output)
+	}
+	if string(output) != "Ada 37 10.5 true\n" {
+		t.Fatalf("output %q", output)
+	}
+}
+
+func TestGFlowRecordValidation(t *testing.T) {
+	prefix := `record First
+  value: whole
+end
+record Second
+  value: whole
+end
+`
+	for _, tt := range []struct {
+		name, source, want string
+	}{
+		{"unknown record", prefix + "let item be Missing(value: 1)", `unknown record type "Missing"`},
+		{"unknown field", prefix + "let item be First(other: 1)", `record "First" has no field "other"`},
+		{"missing field", prefix + "let item be First()", `record "First" requires values for all 1 fields`},
+		{"duplicate constructor field", prefix + "let item be First(value: 1, value: 2)", `duplicate value for record field "value"`},
+		{"positional constructor", prefix + "let item be First(1)", "constructor requires named fields"},
+		{"wrong field type", prefix + `let item be First(value: "one")`, "incompatible types"},
+		{"unknown access", prefix + "let item be First(value: 1)\nsay item.other", `record "First" has no field "other"`},
+		{"nominal mismatch", prefix + "var item be First(value: 1)\nset item to Second(value: 2)", "incompatible types"},
+		{"duplicate record", prefix + "record First\nother: text\nend", `duplicate record "First"`},
+		{"function name collision", prefix + "define First()\nreturn 1\nend", `function name "First" conflicts with a record`},
+		{"record name collision", "record person\nvalue: whole\nend\nsay 1", "record type names must begin"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := CompileGFlow(tt.source)
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("got error %v, want %q", err, tt.want)
+			}
+		})
+	}
+	_, err := CompileGFlowLibrary(prefix+`export define Echo(person: Missing) returns First
+  return First(value: 1)
+end
+`, "records")
+	if err == nil || !strings.Contains(err.Error(), `unknown record type "Missing"`) {
+		t.Fatalf("unknown typed record must fail: %v", err)
 	}
 }
 
