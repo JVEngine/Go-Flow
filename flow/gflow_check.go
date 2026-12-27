@@ -2,6 +2,7 @@ package flow
 
 import (
 	"fmt"
+	"go/types"
 	"math"
 	"strconv"
 	"strings"
@@ -51,6 +52,16 @@ type gfRecordDef struct {
 	fields       map[string]gfRecordField
 	ordered      []gfRecordField
 }
+type gfGoPackage struct {
+	alias, goName, path string
+	pkg                 *types.Package
+}
+type gfGoFunction struct {
+	pkg    *gfGoPackage
+	name   string
+	params []int
+	result int
+}
 type gfBinding struct {
 	name, goName string
 	typ          *gfType
@@ -67,6 +78,7 @@ type gfFunction struct {
 	returns      bool
 	host         bool
 	exported     bool
+	module       bool
 }
 type gfScope struct {
 	names    map[string]*gfBinding
@@ -82,16 +94,20 @@ type gfPendingField struct {
 	expr     *gfExpr
 }
 type gfChecker struct {
-	types       []*gfType
-	constraints []gfConstraint
-	fields      []gfPendingField
-	functions   map[string]*gfFunction
-	records     map[string]*gfRecordDef
-	recordOrder []*gfRecordDef
-	ordered     []*gfFunction
-	program     []*gfStmt
-	main        *gfScope
-	next        int
+	types           []*gfType
+	constraints     []gfConstraint
+	fields          []gfPendingField
+	functions       map[string]*gfFunction
+	records         map[string]*gfRecordDef
+	recordOrder     []*gfRecordDef
+	goPackages      map[string]*gfGoPackage
+	moduleFunctions map[string]string
+	moduleRecords   map[string]string
+	moduleAliases   map[string]bool
+	ordered         []*gfFunction
+	program         []*gfStmt
+	main            *gfScope
+	next            int
 }
 
 func (c *gfChecker) newType(mask, line int) *gfType {
@@ -125,7 +141,7 @@ func gfError(line int, message string, args ...any) error {
 	return fmt.Errorf("line %d: %s", line, fmt.Sprintf(message, args...))
 }
 func (c *gfChecker) declare(scope *gfScope, name string, mutable bool, line int) (*gfBinding, error) {
-	if scope.names[name] != nil || c.functions[name] != nil || c.records[name] != nil {
+	if scope.names[name] != nil || c.functions[name] != nil || c.records[name] != nil || c.goPackages[name] != nil {
 		return nil, gfError(line, "duplicate name %q", name)
 	}
 	b := &gfBinding{name: name, goName: fmt.Sprintf("gfV%d", c.next), typ: c.newType(gfValue, line), mutable: mutable}
@@ -151,8 +167,18 @@ func gfHasReturn(body []*gfStmt) bool {
 	}
 	return false
 }
-func gfCheck(body []*gfStmt) (*gfChecker, error) {
-	c := &gfChecker{functions: map[string]*gfFunction{}, records: map[string]*gfRecordDef{}, program: body, main: gfNewScope()}
+func gfCheck(body []*gfStmt, goPackages map[string]*gfGoPackage, moduleFunctions, moduleRecords map[string]string) (*gfChecker, error) {
+	c := &gfChecker{functions: map[string]*gfFunction{}, records: map[string]*gfRecordDef{}, goPackages: goPackages,
+		moduleFunctions: moduleFunctions, moduleRecords: moduleRecords, moduleAliases: map[string]bool{},
+		program: body, main: gfNewScope()}
+	for qualified := range moduleFunctions {
+		alias, _, _ := strings.Cut(qualified, ".")
+		c.moduleAliases[alias] = true
+	}
+	for qualified := range moduleRecords {
+		alias, _, _ := strings.Cut(qualified, ".")
+		c.moduleAliases[alias] = true
+	}
 	for _, s := range body {
 		if s.kind != "record" {
 			continue
@@ -189,19 +215,26 @@ func gfCheck(body []*gfStmt) (*gfChecker, error) {
 		if c.records[s.name] != nil {
 			return nil, gfError(s.line, "function name %q conflicts with a record", s.name)
 		}
+		if c.goPackages[s.name] != nil {
+			return nil, gfError(s.line, "function name %q conflicts with an import alias", s.name)
+		}
 		if c.functions[s.name] != nil {
 			return nil, gfError(s.line, "duplicate function %q", s.name)
 		}
-		f := &gfFunction{name: s.name, goName: fmt.Sprintf("gfF%d", len(c.ordered)), body: s.body, scope: gfNewScope(), returns: s.kind == "host" || gfHasReturn(s.body), host: s.kind == "host", exported: s.exported}
+		f := &gfFunction{name: s.name, goName: fmt.Sprintf("gfF%d", len(c.ordered)), body: s.body, scope: gfNewScope(), returns: s.kind == "host" || gfHasReturn(s.body), host: s.kind == "host", exported: s.exported && s.moduleID == "", module: s.moduleID != ""}
 		mask := gfValue
 		var resultRecord *gfRecordDef
 		if !f.returns {
 			mask = gfVoid
 		}
 		if s.resultTypeName != "" {
-			record := c.records[s.resultTypeName]
+			recordName := s.resultTypeName
+			if imported := c.moduleRecords[recordName]; imported != "" {
+				recordName = imported
+			}
+			record := c.records[recordName]
 			if record == nil {
-				return nil, gfError(s.line, "unknown record type %q", s.resultTypeName)
+				return nil, gfError(s.line, "unknown record type %q", recordName)
 			}
 			mask = gfRecord
 			resultRecord = record
@@ -227,9 +260,13 @@ func gfCheck(body []*gfStmt) (*gfChecker, error) {
 			if len(s.paramTypes) > 0 {
 				b.typ.mask = s.paramTypes[i]
 				if s.paramTypeNames[i] != "" {
-					record := c.records[s.paramTypeNames[i]]
+					recordName := s.paramTypeNames[i]
+					if imported := c.moduleRecords[recordName]; imported != "" {
+						recordName = imported
+					}
+					record := c.records[recordName]
 					if record == nil {
-						return nil, gfError(s.line, "unknown record type %q", s.paramTypeNames[i])
+						return nil, gfError(s.line, "unknown record type %q", recordName)
 					}
 					b.typ.record = record
 				}
@@ -327,7 +364,7 @@ func (c *gfChecker) contracts(fn *gfFunction) error {
 }
 
 func gfCheckContractPurity(expression *gfExpr) error {
-	if expression.op == "call" {
+	if expression.op == "call" || expression.op == "goCall" {
 		return gfError(expression.line, "function calls are not allowed in contracts")
 	}
 	for _, argument := range expression.args {
@@ -504,6 +541,55 @@ func (c *gfChecker) expression(e *gfExpr, scope *gfScope, init map[*gfBinding]bo
 		}
 	}
 	switch e.op {
+	case "qualifiedCall", "qualifiedConstruct":
+		qualifiedName := e.qualifier + "." + e.value
+		if target := c.moduleFunctions[qualifiedName]; target != "" && e.op == "qualifiedCall" {
+			e.op, e.value, e.typ = "call", target, nil
+			return c.expression(e, scope, init)
+		}
+		if target := c.moduleRecords[qualifiedName]; target != "" && e.op == "qualifiedConstruct" {
+			e.op, e.value, e.typ = "construct", target, nil
+			return c.expression(e, scope, init)
+		}
+		if c.moduleAliases[e.qualifier] {
+			if e.op == "qualifiedConstruct" {
+				return gfError(e.line, "source module %q does not export record %q", e.qualifier, e.value)
+			}
+			return gfError(e.line, "source module %q does not export function %q", e.qualifier, e.value)
+		}
+		pkg := c.goPackages[e.qualifier]
+		if pkg == nil {
+			return gfError(e.line, "unknown import alias %q", e.qualifier)
+		}
+		object := pkg.pkg.Scope().Lookup(e.value)
+		function, ok := object.(*types.Func)
+		if !ok || !function.Exported() {
+			return gfError(e.line, "Go package %q has no exported function %q", pkg.path, e.value)
+		}
+		if e.op == "qualifiedConstruct" {
+			return gfError(e.line, "Go functions do not accept named constructor arguments")
+		}
+		signature, ok := function.Type().(*types.Signature)
+		if !ok || signature.Variadic() || signature.Params().Len() != len(e.args) || signature.Results().Len() != 1 {
+			return gfError(e.line, "Go function %s.%s must have fixed scalar parameters and one scalar result", e.qualifier, e.value)
+		}
+		goFunction := &gfGoFunction{pkg: pkg, name: e.value}
+		for i, arg := range e.args {
+			paramType, ok := gfGoScalar(signature.Params().At(i).Type())
+			if !ok {
+				return gfError(e.line, "Go function %s.%s uses an unsupported parameter type", e.qualifier, e.value)
+			}
+			goFunction.params = append(goFunction.params, paramType)
+			c.equal(arg.typ, c.newType(paramType, arg.line), e.line)
+		}
+		resultType, ok := gfGoScalar(signature.Results().At(0).Type())
+		if !ok {
+			return gfError(e.line, "Go function %s.%s uses an unsupported result type", e.qualifier, e.value)
+		}
+		goFunction.result = resultType
+		e.goFunc = goFunction
+		e.op = "goCall"
+		e.typ.mask = resultType
 	case "field":
 		receiver := e.args[0].typ
 		if receiver.record != nil {
@@ -644,6 +730,25 @@ func (c *gfChecker) expression(e *gfExpr, scope *gfScope, init map[*gfBinding]bo
 		return gfError(e.line, "unsupported expression %q", e.op)
 	}
 	return nil
+}
+
+func gfGoScalar(typ types.Type) (int, bool) {
+	basic, ok := types.Unalias(typ).(*types.Basic)
+	if !ok {
+		return 0, false
+	}
+	switch basic.Kind() {
+	case types.Int64:
+		return gfInt, true
+	case types.Float64:
+		return gfFloat, true
+	case types.String:
+		return gfText, true
+	case types.Bool:
+		return gfBool, true
+	default:
+		return 0, false
+	}
 }
 
 func (c *gfChecker) recordConstructor(e *gfExpr, record *gfRecordDef) error {

@@ -9,10 +9,22 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 )
+
+// GFlowModuleResolver resolves one relative source import from its importing
+// module and returns a stable module name and source text.
+type GFlowModuleResolver func(from, importPath string) (moduleName, source string, err error)
+
+// GFlowOptions configures source-module and explicitly allowlisted Go imports.
+type GFlowOptions struct {
+	SourceName    string
+	ResolveModule GFlowModuleResolver
+	GoPackages    []string
+}
 
 type gfDiagnosticError struct {
 	code string
@@ -113,6 +125,11 @@ func CompileGFlow(source string) (string, error) {
 	return compileGFlow(source, "", false)
 }
 
+// CompileGFlowWithOptions compiles readable GFlow with explicit import access.
+func CompileGFlowWithOptions(source string, options GFlowOptions) (string, error) {
+	return compileGFlowWithOptions(source, "", false, options)
+}
+
 // GFlowSourceRange is a half-open source range. Offsets are UTF-8 byte offsets;
 // line and column values are one-based, with columns counting Unicode code points.
 type GFlowSourceRange struct {
@@ -152,6 +169,14 @@ func CompileGFlowLibrary(source, packageName string) (string, error) {
 	return compileGFlow(source, packageName, true)
 }
 
+// CompileGFlowLibraryWithOptions compiles a library with explicit import access.
+func CompileGFlowLibraryWithOptions(source, packageName string, options GFlowOptions) (string, error) {
+	if !token.IsIdentifier(packageName) || packageName == "_" || packageName == "main" {
+		return "", fmt.Errorf("library package name must be a non-main Go identifier")
+	}
+	return compileGFlowWithOptions(source, packageName, true, options)
+}
+
 // GFlowParameter describes a typed function parameter in a GFlow library.
 type GFlowParameter struct {
 	Name string `json:"name"`
@@ -171,7 +196,12 @@ type GFlowSignature struct {
 // It applies the same source-level validation as CompileGFlowLibrary without
 // generating Go.
 func InspectGFlowLibrary(source string) ([]GFlowSignature, error) {
-	checked, err := analyzeGFlow(source, true)
+	return InspectGFlowLibraryWithOptions(source, GFlowOptions{})
+}
+
+// InspectGFlowLibraryWithOptions inspects signatures using explicit imports.
+func InspectGFlowLibraryWithOptions(source string, options GFlowOptions) ([]GFlowSignature, error) {
+	checked, err := analyzeGFlowWithOptions(source, true, options)
 	if err != nil {
 		return nil, err
 	}
@@ -195,6 +225,10 @@ func InspectGFlowLibrary(source string) ([]GFlowSignature, error) {
 }
 
 func analyzeGFlow(source string, library bool) (*gfChecker, error) {
+	return analyzeGFlowWithOptions(source, library, GFlowOptions{})
+}
+
+func analyzeGFlowWithOptions(source string, library bool, options GFlowOptions) (*gfChecker, error) {
 	tokens, err := gfLex(source)
 	if err != nil {
 		return nil, gfWrapDiagnosticError("gflow.lex", err)
@@ -203,6 +237,10 @@ func analyzeGFlow(source string, library bool) (*gfChecker, error) {
 	body, err := p.block(true)
 	if err != nil {
 		return nil, gfWrapDiagnosticError("gflow.parse", err)
+	}
+	body, goPackages, moduleFunctions, moduleRecords, err := gfResolveImports(body, options, len(source))
+	if err != nil {
+		return nil, gfWrapDiagnosticError("gflow.import", err)
 	}
 	statements := 0
 	for _, s := range body {
@@ -241,7 +279,7 @@ func analyzeGFlow(source string, library bool) (*gfChecker, error) {
 			return nil, gfWrapDiagnosticError("gflow.validate", err)
 		}
 	}
-	checked, err := gfCheck(body)
+	checked, err := gfCheck(body, goPackages, moduleFunctions, moduleRecords)
 	if err != nil {
 		return nil, gfWrapDiagnosticError("gflow.check", err)
 	}
@@ -249,7 +287,11 @@ func analyzeGFlow(source string, library bool) (*gfChecker, error) {
 }
 
 func compileGFlow(source, packageName string, library bool) (string, error) {
-	checked, err := analyzeGFlow(source, library)
+	return compileGFlowWithOptions(source, packageName, library, GFlowOptions{})
+}
+
+func compileGFlowWithOptions(source, packageName string, library bool, options GFlowOptions) (string, error) {
+	checked, err := analyzeGFlowWithOptions(source, library, options)
 	if err != nil {
 		return "", err
 	}
@@ -302,7 +344,26 @@ func compileGFlow(source, packageName string, library bool) (string, error) {
 		g.statements(checked.program, nil)
 		g.out.WriteString("return nil\n}\n")
 	}
-	result, err := format.Source([]byte(g.out.String()))
+	generated := g.out.String()
+	if len(checked.goPackages) > 0 {
+		importBlock := strings.Index(generated, "import (\n")
+		if importBlock < 0 {
+			return "", gfWrapDiagnosticError("gflow.generate", errors.New("generated Go has no import block"))
+		}
+		importBlock += len("import (\n")
+		var imports strings.Builder
+		aliases := make([]string, 0, len(checked.goPackages))
+		for alias := range checked.goPackages {
+			aliases = append(aliases, alias)
+		}
+		sort.Strings(aliases)
+		for _, alias := range aliases {
+			pkg := checked.goPackages[alias]
+			fmt.Fprintf(&imports, "%s %q\n", pkg.goName, pkg.path)
+		}
+		generated = generated[:importBlock] + imports.String() + generated[importBlock:]
+	}
+	result, err := format.Source([]byte(generated))
 	if err != nil {
 		return "", gfWrapDiagnosticError("gflow.generate", fmt.Errorf("invalid generated gflow Go: %w", err))
 	}
@@ -627,6 +688,9 @@ func (g *gfGenerator) expression(e *gfExpr) string {
 		return e.binding.goName
 	case "call":
 		return e.function.goName + "(gfState" + gfArgumentSuffix(args) + ")"
+	case "goCall":
+		call := e.goFunc.pkg.goName + "." + e.goFunc.name + "(" + strings.Join(args, ", ") + ")"
+		return gfLibraryValue(e.typ, call, e.line)
 	case "interpolate":
 		return "gfTextJoin(" + line + gfArgumentSuffix(args) + ")"
 	case "join":

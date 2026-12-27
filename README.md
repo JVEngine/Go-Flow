@@ -8,8 +8,8 @@ explicitly.
 The canonical source extension is `.gflow`. The readable-language milestone
 follows the `say`, `let`, `if`, `repeat`, `define`, and `ask` subset of the local
 JVM-Flow language reference, with Go-keyword aliases. It is not a full JFlow
-implementation: intents, lock files, concurrency, and general package imports
-in the new language remain future work.
+implementation: intents, lock files, concurrency, and unrestricted package
+imports in the new language remain future work.
 
 ## Quick start
 
@@ -90,6 +90,8 @@ selects the legacy compiler explicitly, independently of the extension.
 | Call and return | `f(a, b)`, `call f with a and b`; `return expression`/`give back expression` |
 | Assertion | `expect condition` or `assert condition` |
 | Function contracts | Leading `requires condition` and `ensures condition` clauses inside a function |
+| Source module | `use "./math.gflow" as math` |
+| Go package | `use go "strings" as textutil` (explicit allowlist required) |
 
 Keywords are case-insensitive; names are case-sensitive. Arithmetic, comparison,
 and logical operators accept symbols and English phrases such as `times`, `plus`, `is at least`, and
@@ -117,6 +119,27 @@ define positive(value)
   return value
 end
 ```
+
+Source modules are relative `.gflow` files. Their exported functions and records
+are accessed through the declared namespace; private declarations remain
+internal. Module cycles are rejected. The embeddable API
+`CompileGFlowWithOptions` accepts a resolver callback which returns a stable
+module identity and source text. The CLI resolves paths relative to the
+importing file and confines them to the root source directory.
+
+Go package imports require explicit permission. The compiler API accepts
+`GFlowOptions.GoPackages`; the CLI uses repeatable `-go-package path` flags:
+
+```text
+use go "strings" as textutil
+say textutil.ToUpper("hello")
+```
+
+Only exported package functions with fixed scalar parameters and exactly one
+scalar result (`int64`, `float64`, `string`, or `bool`) are callable. The
+allowlist controls package imports, not function effects: explicitly allowed Go
+functions are trusted and are not sandboxed. Native Go blocks remain separate
+and require the legacy `-allow-go` option.
 
 Every `requires` condition is checked before the body; every `ensures` condition
 is checked on every return, with `result` bound to the returned value. Contract
@@ -492,8 +515,8 @@ host errors support `errors.Is`. Each call has independent execution budgets.
 Text and decimal values crossing the boundary are checked against the language's
 text and finite-number limits.
 
-Library top level permits an optional flow header, record declarations,
-functions, and host declarations. `say` and `ask` are unavailable in library
+Library top level permits an optional flow header, source imports, record
+declarations, functions, and host declarations. `say` and `ask` are unavailable in library
 functions; provide explicit host bindings for I/O instead. Cancellation is cooperative: GFlow
 checks the context at function and loop steps and around host calls, but cannot
 interrupt a host function that ignores its context. Host functions are trusted

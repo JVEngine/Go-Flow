@@ -2,6 +2,7 @@ package flow
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -164,7 +165,7 @@ func TestGFlowVerification(t *testing.T) {
 		{"say 1__2", "invalid number"},
 		{"say fmt.Println(1)", "expected a scalar"},
 		{"say int64(1)", "expected a scalar"},
-		{"use \"os\"\nsay 1", "expected a scalar"},
+		{"use \"os\"\nsay 1", `expected "as"`},
 		{"go\nfunc evil()\nend\nend\nsay 1", "expected a scalar"},
 		{"say func() int { return 1 }()", "unsupported character"},
 		{"let _private be 1", "reserved name"},
@@ -369,6 +370,277 @@ say ada.name, ada.age, ada.score, ada.active
 	}
 	if string(output) != "Ada 37 10.5 true\n" {
 		t.Fatalf("output %q", output)
+	}
+}
+
+func TestGFlowAllowlistedGoPackages(t *testing.T) {
+	source := `use go "strings" as textutil
+say textutil.ToUpper("hello")
+`
+	if _, err := CompileGFlow(source); err == nil || !strings.Contains(err.Error(), "not explicitly allowlisted") {
+		t.Fatalf("Go imports must require explicit allowlisting: %v", err)
+	}
+	generated, err := CompileGFlowWithOptions(source, GFlowOptions{GoPackages: []string{"strings"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	program := filepath.Join(dir, "main.go")
+	if err := os.WriteFile(program, []byte(generated), 0600); err != nil {
+		t.Fatal(err)
+	}
+	binary := filepath.Join(dir, "program")
+	if output, err := exec.Command("go", "build", "-o", binary, program).CombinedOutput(); err != nil {
+		t.Fatalf("build imported Go package: %v\n%s", err, output)
+	}
+	output, err := exec.Command(binary).CombinedOutput()
+	if err != nil || string(output) != "HELLO\n" {
+		t.Fatalf("run imported Go function: %v\n%s", err, output)
+	}
+}
+
+func TestGFlowAllowlistedGoPackageValidation(t *testing.T) {
+	for _, tt := range []struct {
+		name, source, want string
+	}{
+		{"unknown selector", `use go "strings" as s
+say s.DoesNotExist("x")`, `has no exported function "DoesNotExist"`},
+		{"unsupported scalar type", `use go "strings" as s
+say s.Repeat("x", 2)`, "unsupported parameter type"},
+		{"Go call in contract", `use go "strings" as s
+define hasPrefix(value)
+  requires s.HasPrefix(value, "x")
+  return true
+end`, "function calls are not allowed in contracts"},
+		{"missing resolver", `use "./math.gflow" as arithmetic
+say 1`, "source module imports require a module resolver"},
+		{"mixed constructor args", `use go "strings" as s
+say s.ToUpper(value: "x")`, "Go function"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := CompileGFlowWithOptions(tt.source, GFlowOptions{GoPackages: []string{"strings"}})
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("got error %v, want %q", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestGFlowSourceModuleImports(t *testing.T) {
+	modules := map[string]string{
+		"/project/math.gflow": `export define AddOne(value: whole) returns whole
+  return value + 1
+end
+`,
+		"/project/person.gflow": `export record Person
+  name: text
+  age: whole
+end
+export define NewPerson(name: text, age: whole) returns Person
+  return Person(name: name, age: age)
+end
+`,
+		"/project/wrapper.gflow": `use "./math.gflow" as math
+use go "strings" as textutil
+export define AddTwo(value: whole) returns whole
+  return math.AddOne(value) + 1
+end
+export define UpperName(value: text) returns text
+  return textutil.ToUpper(value)
+end
+`,
+	}
+	options := GFlowOptions{
+		SourceName: "/project/main.gflow",
+		GoPackages: []string{"strings"},
+		ResolveModule: func(from, importPath string) (string, string, error) {
+			// The resolver receives the importing module's stable identity.
+			if from == "/project/wrapper.gflow" {
+				importPath = strings.TrimPrefix(importPath, "./")
+			} else {
+				importPath = strings.TrimPrefix(importPath, "./")
+			}
+			name := "/project/" + importPath
+			source, ok := modules[name]
+			if !ok {
+				return "", "", fmt.Errorf("unknown module %s", name)
+			}
+			return name, source, nil
+		},
+	}
+	source := `use "./person.gflow" as people
+use "./wrapper.gflow" as arithmetic
+use go "strings" as textutil
+let person be people.NewPerson("Ada", 37)
+say person.name, arithmetic.AddTwo(person.age), arithmetic.UpperName(person.name), textutil.ToLower("Z")
+`
+	generated, err := CompileGFlowWithOptions(source, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	program := filepath.Join(dir, "main.go")
+	if err := os.WriteFile(program, []byte(generated), 0600); err != nil {
+		t.Fatal(err)
+	}
+	binary := filepath.Join(dir, "program")
+	if output, err := exec.Command("go", "build", "-o", binary, program).CombinedOutput(); err != nil {
+		t.Fatalf("build source modules: %v\n%s", err, output)
+	}
+	output, err := exec.Command(binary).CombinedOutput()
+	if err != nil || string(output) != "Ada 39 ADA z\n" {
+		t.Fatalf("run source modules: %v\n%s", err, output)
+	}
+}
+
+func TestGFlowSourceModuleImportErrors(t *testing.T) {
+	module := `export define Public() returns whole
+  return 1
+end
+define Hidden()
+  return 2
+end
+`
+	resolver := func(from, importPath string) (string, string, error) {
+		switch importPath {
+		case "./module.gflow":
+			return "/project/module.gflow", module, nil
+		case "./cycle.gflow":
+			return "/project/cycle.gflow", `use "./cycle.gflow" as again
+export define F() returns whole
+  return 1
+end`, nil
+		default:
+			return "", "", fmt.Errorf("not found")
+		}
+	}
+	for _, tt := range []struct {
+		name, source, want string
+	}{
+		{"private function", `use "./module.gflow" as m
+say m.Hidden()`, `does not export function "Hidden"`},
+		{"missing resolver", `use "./module.gflow" as m
+say 1`, "source module imports require a module resolver"},
+		{"cycle", `use "./cycle.gflow" as m
+say m.F()`, "source module import cycle"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			options := GFlowOptions{SourceName: "/project/main.gflow", ResolveModule: resolver}
+			if tt.name == "missing resolver" {
+				options.ResolveModule = nil
+			}
+			_, err := CompileGFlowWithOptions(tt.source, options)
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("got error %v, want %q", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestGFlowSourceModuleAliasesDoNotLeakAcrossModules(t *testing.T) {
+	modules := map[string]string{
+		"/project/child.gflow": `use "./inner.gflow" as util
+export define Value() returns whole
+  return util.Hidden()
+end
+`,
+		"/project/inner.gflow": `export define Visible() returns whole
+  return 1
+end
+define Hidden()
+  return 2
+end
+`,
+		"/project/outer.gflow": `export define Hidden() returns whole
+  return 3
+end
+`,
+	}
+	options := GFlowOptions{
+		SourceName: "/project/main.gflow",
+		ResolveModule: func(_, importPath string) (string, string, error) {
+			name := "/project/" + strings.TrimPrefix(importPath, "./")
+			source, ok := modules[name]
+			if !ok {
+				return "", "", fmt.Errorf("unknown module %s", name)
+			}
+			return name, source, nil
+		},
+	}
+	source := `use "./child.gflow" as child
+use "./outer.gflow" as util
+say child.Value()
+`
+	if _, err := CompileGFlowWithOptions(source, options); err == nil ||
+		!strings.Contains(err.Error(), `source module "util" does not export function "Hidden"`) {
+		t.Fatalf("outer alias leaked into child module resolution: %v", err)
+	}
+}
+
+func TestGFlowSourceModuleImportedOnceWithAliases(t *testing.T) {
+	module := `export record Item
+  value: whole
+end
+export define CreateItem(value: whole) returns Item
+  return Item(value: value)
+end
+`
+	source := `use "./item.gflow" as first
+use "./item.gflow" as second
+var item be first.CreateItem(1)
+set item to second.CreateItem(2)
+say item.value
+`
+	options := GFlowOptions{
+		SourceName: "/project/main.gflow",
+		ResolveModule: func(_, _ string) (string, string, error) {
+			return "/project/item.gflow", module, nil
+		},
+	}
+	generated, err := CompileGFlowWithOptions(source, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	program := filepath.Join(dir, "main.go")
+	if err := os.WriteFile(program, []byte(generated), 0600); err != nil {
+		t.Fatal(err)
+	}
+	binary := filepath.Join(dir, "program")
+	if output, err := exec.Command("go", "build", "-o", binary, program).CombinedOutput(); err != nil {
+		t.Fatalf("build duplicate module aliases: %v\n%s", err, output)
+	}
+	output, err := exec.Command(binary).CombinedOutput()
+	if err != nil || string(output) != "2\n" {
+		t.Fatalf("run duplicate module aliases: %v\n%s", err, output)
+	}
+}
+
+func TestGFlowSourceModuleRecordTypeInterop(t *testing.T) {
+	module := `export record Person
+  name: text
+end
+`
+	source := `use "./person.gflow" as people
+export define Echo(person: people.Person) returns people.Person
+  return person
+end
+`
+	options := GFlowOptions{
+		SourceName: "/project/library.gflow",
+		ResolveModule: func(_, _ string) (string, string, error) {
+			return "/project/person.gflow", module, nil
+		},
+	}
+	if _, err := CompileGFlowLibraryWithOptions(source, "library", options); err != nil {
+		t.Fatal(err)
+	}
+	signatures, err := InspectGFlowLibraryWithOptions(source, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(signatures) != 1 || signatures[0].Parameters[0].Type != signatures[0].Result {
+		t.Fatalf("module record type mismatch in exported signature: %#v", signatures)
 	}
 }
 
