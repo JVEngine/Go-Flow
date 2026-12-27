@@ -14,8 +14,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/iTasks/Go-Flow/ai"
-	"github.com/iTasks/Go-Flow/flow"
+	"github.com/JVEngine/Go-Flow/ai"
+	"github.com/JVEngine/Go-Flow/flow"
 )
 
 const usage = `Usage: gflow <check|compile|build|run|generate> [flags] [file]

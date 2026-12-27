@@ -2,7 +2,7 @@
 
 ## Build, test, and lint
 
-Requires Go 1.22 or newer. The module is `github.com/iTasks/Go-Flow` and
+Requires Go 1.22 or newer. The module is `github.com/JVEngine/Go-Flow` and
 uses only the standard library. Run commands from the repository root:
 
 ```powershell

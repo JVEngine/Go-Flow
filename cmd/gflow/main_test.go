@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/iTasks/Go-Flow/ai"
+	"github.com/JVEngine/Go-Flow/ai"
 )
 
 func TestCompileCommand(t *testing.T) {
