@@ -389,7 +389,7 @@ say textutil.ToUpper("hello")
 	if err := os.WriteFile(program, []byte(generated), 0600); err != nil {
 		t.Fatal(err)
 	}
-	binary := filepath.Join(dir, "program")
+	binary := filepath.Join(dir, "program.exe")
 	if output, err := exec.Command("go", "build", "-o", binary, program).CombinedOutput(); err != nil {
 		t.Fatalf("build imported Go package: %v\n%s", err, output)
 	}
@@ -483,7 +483,7 @@ say person.name, arithmetic.AddTwo(person.age), arithmetic.UpperName(person.name
 	if err := os.WriteFile(program, []byte(generated), 0600); err != nil {
 		t.Fatal(err)
 	}
-	binary := filepath.Join(dir, "program")
+	binary := filepath.Join(dir, "program.exe")
 	if output, err := exec.Command("go", "build", "-o", binary, program).CombinedOutput(); err != nil {
 		t.Fatalf("build source modules: %v\n%s", err, output)
 	}
@@ -606,7 +606,7 @@ say item.value
 	if err := os.WriteFile(program, []byte(generated), 0600); err != nil {
 		t.Fatal(err)
 	}
-	binary := filepath.Join(dir, "program")
+	binary := filepath.Join(dir, "program.exe")
 	if output, err := exec.Command("go", "build", "-o", binary, program).CombinedOutput(); err != nil {
 		t.Fatalf("build duplicate module aliases: %v\n%s", err, output)
 	}
