@@ -1,0 +1,45 @@
+name: Go CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Go ${{ matrix.go-version }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        go-version: ["1.22.x", stable]
+        exclude:
+          - os: macos-latest
+            go-version: "1.22.x"
+        include:
+          # Go 1.22 binaries lack LC_UUID, which macOS 26 requires.
+          - os: macos-15
+            go-version: "1.22.x"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go-version }}
+          cache: true
+          cache-dependency-path: go.mod
+      - name: Test
+        run: go test ./...
+      - name: Build
+        run: go build ./...
+      - name: Vet
+        run: go vet ./...
+      - name: Build 32-bit Linux
+        if: matrix.os == 'ubuntu-latest' && matrix.go-version == 'stable'
+        env:
+          GOARCH: 386
+        run: go build ./...
