@@ -176,6 +176,72 @@ func TestGFlowLanguageSelection(t *testing.T) {
 	}
 }
 
+func TestGFlowSourceModuleCLI(t *testing.T) {
+	dir := t.TempDir()
+	mainPath := filepath.Join(dir, "main.gflow")
+	modulePath := filepath.Join(dir, "math.gflow")
+	if err := os.WriteFile(mainPath, []byte(`use "./math.gflow" as math
+say math.AddOne(41)
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(modulePath, []byte(`export define AddOne(value: whole) returns whole
+return value + 1
+end
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if err := command(context.Background(), []string{"run", mainPath}, nil, &stdout, &stderr); err != nil {
+		t.Fatal(stderr.String(), err)
+	}
+	if stdout.String() != "42\n" {
+		t.Fatalf("got %q", stdout.String())
+	}
+}
+
+func TestGFlowSourceModuleCLIPathBoundary(t *testing.T) {
+	root := t.TempDir()
+	outsideDir := t.TempDir()
+	mainPath := filepath.Join(root, "main.gflow")
+	importPath := "../" + filepath.Base(outsideDir) + "/outside.gflow"
+	source := `use "` + importPath + `" as external
+say external.Value()
+`
+	if err := os.WriteFile(mainPath, []byte(source), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outsideDir, "outside.gflow"), []byte(`export define Value() returns whole
+return 1
+end
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	err := command(context.Background(), []string{"check", mainPath}, nil, &stdout, &stderr)
+	if err == nil || !strings.Contains(err.Error(), "must remain inside the source directory") {
+		t.Fatalf("module import escaped the source directory: %v", err)
+	}
+}
+
+func TestGFlowGoPackageCLI(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	source := `use go "strings" as textutil
+say textutil.ToUpper("hello")
+`
+	if err := command(context.Background(), []string{"run", "-language", "gflow", "-go-package", "strings", "-"},
+		strings.NewReader(source), &stdout, &stderr); err != nil {
+		t.Fatal(stderr.String(), err)
+	}
+	if stdout.String() != "HELLO\n" {
+		t.Fatalf("got %q", stdout.String())
+	}
+	if err := command(context.Background(), []string{"check", "-go-package", "strings", "-"},
+		strings.NewReader("say 1"), &stdout, &stderr); err == nil || !strings.Contains(err.Error(), "requires the readable gflow") {
+		t.Fatalf("legacy flow accepted Go package allowlist: %v", err)
+	}
+}
+
 func TestGFlowBuildDefaultOutput(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "program.gflow")
 	if err := os.WriteFile(path, []byte("say 42"), 0600); err != nil {

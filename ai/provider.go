@@ -40,9 +40,11 @@ expect total is 36
 say total
 You may also use Go-keyword aliases: var, const, if/else, for, func, and return.
 Use supported GFlow scalar expressions, homogeneous immutable list literals and
-zero-based indexing, functions, decisions, loops, text input, and optional leading
-requires/ensures function contracts. Contract conditions may use parameters and
-(for ensures) result, but must not call functions. Do not output entire lists.
+zero-based indexing, uppercase-named records with scalar fields and named
+constructors, adjacent-dot field access, functions, decisions, loops, text
+input, and optional leading requires/ensures function contracts. Contract conditions may use
+parameters and (for ensures) result, but must not call functions. Do not output
+entire lists.
 Never emit imports, native Go blocks, or unsupported Go/JFlow features.
 Correct obvious spelling mistakes and typos in the user's requested flow
 while preserving their intended meaning; do not explain corrections in output.`

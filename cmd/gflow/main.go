@@ -29,6 +29,7 @@ generate  Translate a prompt to a validated flow; never execute it.
 Common flags (before the file):
   -language auto Select gflow or legacy flow (stdin defaults to flow).
   -package name  Compile readable GFlow to an importable Go package.
+  -go-package path Allow a Go package for readable GFlow imports (repeatable).
   -allow-go       Permit trusted native Go (not sandboxed).
   -o path        Write to a new file, never overwrite existing files.
   -timeout 2m    Bound compilation, execution, or generation.
@@ -80,6 +81,8 @@ func command(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	allowGo := flags.Bool("allow-go", false, "permit trusted native Go")
 	language := flags.String("language", "auto", "source language: auto, gflow, or flow")
 	packageName := flags.String("package", "", "compile readable GFlow to a named Go package")
+	var goPackages arguments
+	flags.Var(&goPackages, "go-package", "explicitly allow a Go package for readable imports (repeatable)")
 	enableAI := flags.Bool("ai", true, "enable AI generation")
 	output := flags.String("o", "", "new output file")
 	timeout := flags.Duration("timeout", 2*time.Minute, "operation timeout")
@@ -105,6 +108,9 @@ func command(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	}
 	if *packageName != "" && (action != "compile" || *allowGo) {
 		return errors.New("-package requires compile without -allow-go")
+	}
+	if action == "generate" && len(goPackages) > 0 {
+		return errors.New("-go-package is not supported by generate")
 	}
 	ctx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
@@ -215,14 +221,67 @@ func command(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 			selectedLanguage = "gflow"
 		}
 	}
+	if len(goPackages) > 0 && selectedLanguage != "gflow" {
+		return errors.New("-go-package requires the readable gflow language")
+	}
 	var generated string
+	sourceName := input
+	if input != "-" {
+		sourceName, err = filepath.Abs(input)
+		if err != nil {
+			return err
+		}
+	}
+	gflowOptions := flow.GFlowOptions{
+		SourceName: sourceName,
+		GoPackages: goPackages,
+		ResolveModule: func(from, importPath string) (string, string, error) {
+			if from == "-" {
+				return "", "", errors.New("relative source imports require a file input")
+			}
+			relative := filepath.Clean(filepath.FromSlash(importPath))
+			if filepath.IsAbs(relative) || relative == "." || filepath.Ext(relative) != ".gflow" {
+				return "", "", errors.New("source module path must be a relative .gflow path")
+			}
+			modulePath := filepath.Join(filepath.Dir(from), relative)
+			resolved, err := filepath.Abs(modulePath)
+			if err != nil {
+				return "", "", err
+			}
+			rootDir, err := filepath.EvalSymlinks(filepath.Dir(sourceName))
+			if err != nil {
+				return "", "", err
+			}
+			realPath, err := filepath.EvalSymlinks(resolved)
+			if err != nil {
+				return "", "", err
+			}
+			withinRoot, err := filepath.Rel(rootDir, realPath)
+			if err != nil || withinRoot == ".." || strings.HasPrefix(withinRoot, ".."+string(filepath.Separator)) {
+				return "", "", errors.New("source module path must remain inside the source directory")
+			}
+			file, err := openInput(ctx, realPath)
+			if err != nil {
+				return "", "", err
+			}
+			defer file.Close()
+			source, err := readLimitedContext(ctx, file)
+			if err != nil {
+				return "", "", err
+			}
+			return realPath, source, nil
+		},
+	}
 	if *packageName != "" {
 		if selectedLanguage != "gflow" {
 			return errors.New("-package requires the readable gflow language")
 		}
-		generated, err = flow.CompileGFlowLibrary(source, *packageName)
-	} else if selectedLanguage == "gflow" && !*allowGo {
-		generated, err = flow.CompileGFlow(source)
+		generated, err = flow.CompileGFlowLibraryWithOptions(source, *packageName, gflowOptions)
+	} else if selectedLanguage == "gflow" {
+		if *allowGo {
+			return errors.New("-allow-go applies only to the legacy flow language")
+		}
+		generated, err = flow.CompileGFlowWithOptions(source, gflowOptions)
 	} else {
 		generated, err = flow.CompileWithOptions(source, flow.Options{AllowGo: *allowGo})
 	}

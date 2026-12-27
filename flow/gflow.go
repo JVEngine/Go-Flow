@@ -9,10 +9,22 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 )
+
+// GFlowModuleResolver resolves one relative source import from its importing
+// module and returns a stable module name and source text.
+type GFlowModuleResolver func(from, importPath string) (moduleName, source string, err error)
+
+// GFlowOptions configures source-module and explicitly allowlisted Go imports.
+type GFlowOptions struct {
+	SourceName    string
+	ResolveModule GFlowModuleResolver
+	GoPackages    []string
+}
 
 type gfDiagnosticError struct {
 	code string
@@ -102,15 +114,20 @@ func gfLineRange(source string, targetLine int) (GFlowSourceRange, bool) {
 // Go keywords are sentence aliases, never native Go. Compilation checks syntax,
 // definite initialization, function contracts and types without executing the program.
 //
-// Bindings and function signatures have one inferred scalar or list type. Functions
+// Bindings and function signatures have one inferred scalar, list, or record type. Functions
 // accept parameters but do not capture program bindings. Whole arithmetic is
 // checked int64; division has float64 results, including exact quotients.
 // Exact whole quotients that lose precision in float64 fail rather than round.
-// Records, intents, native interop and concurrency are not supported in this
-// standalone mode. CompileGFlowLibrary provides explicit host bindings.
+// Intents, native interop and concurrency are not supported in this standalone
+// mode. CompileGFlowLibrary provides explicit host bindings.
 // Compile and Parse retain their separate, legacy pure-language semantics.
 func CompileGFlow(source string) (string, error) {
 	return compileGFlow(source, "", false)
+}
+
+// CompileGFlowWithOptions compiles readable GFlow with explicit import access.
+func CompileGFlowWithOptions(source string, options GFlowOptions) (string, error) {
+	return compileGFlowWithOptions(source, "", false, options)
 }
 
 // GFlowSourceRange is a half-open source range. Offsets are UTF-8 byte offsets;
@@ -152,6 +169,14 @@ func CompileGFlowLibrary(source, packageName string) (string, error) {
 	return compileGFlow(source, packageName, true)
 }
 
+// CompileGFlowLibraryWithOptions compiles a library with explicit import access.
+func CompileGFlowLibraryWithOptions(source, packageName string, options GFlowOptions) (string, error) {
+	if !token.IsIdentifier(packageName) || packageName == "_" || packageName == "main" {
+		return "", fmt.Errorf("library package name must be a non-main Go identifier")
+	}
+	return compileGFlowWithOptions(source, packageName, true, options)
+}
+
 // GFlowParameter describes a typed function parameter in a GFlow library.
 type GFlowParameter struct {
 	Name string `json:"name"`
@@ -171,7 +196,12 @@ type GFlowSignature struct {
 // It applies the same source-level validation as CompileGFlowLibrary without
 // generating Go.
 func InspectGFlowLibrary(source string) ([]GFlowSignature, error) {
-	checked, err := analyzeGFlow(source, true)
+	return InspectGFlowLibraryWithOptions(source, GFlowOptions{})
+}
+
+// InspectGFlowLibraryWithOptions inspects signatures using explicit imports.
+func InspectGFlowLibraryWithOptions(source string, options GFlowOptions) ([]GFlowSignature, error) {
+	checked, err := analyzeGFlowWithOptions(source, true, options)
 	if err != nil {
 		return nil, err
 	}
@@ -195,6 +225,10 @@ func InspectGFlowLibrary(source string) ([]GFlowSignature, error) {
 }
 
 func analyzeGFlow(source string, library bool) (*gfChecker, error) {
+	return analyzeGFlowWithOptions(source, library, GFlowOptions{})
+}
+
+func analyzeGFlowWithOptions(source string, library bool, options GFlowOptions) (*gfChecker, error) {
 	tokens, err := gfLex(source)
 	if err != nil {
 		return nil, gfWrapDiagnosticError("gflow.lex", err)
@@ -203,6 +237,10 @@ func analyzeGFlow(source string, library bool) (*gfChecker, error) {
 	body, err := p.block(true)
 	if err != nil {
 		return nil, gfWrapDiagnosticError("gflow.parse", err)
+	}
+	body, goPackages, moduleFunctions, moduleRecords, err := gfResolveImports(body, options, len(source))
+	if err != nil {
+		return nil, gfWrapDiagnosticError("gflow.import", err)
 	}
 	statements := 0
 	for _, s := range body {
@@ -217,8 +255,12 @@ func analyzeGFlow(source string, library bool) (*gfChecker, error) {
 	if library {
 		exports := 0
 		for _, s := range body {
-			if s.kind != "flow" && s.kind != "define" && s.kind != "host" {
+			if s.kind != "flow" && s.kind != "define" && s.kind != "host" && s.kind != "record" {
 				err := gfError(s.line, "library top level only permits function and host declarations")
+				return nil, gfWrapDiagnosticError("gflow.validate", err)
+			}
+			if s.kind == "record" && s.name == "Bindings" {
+				err := gfError(s.line, "record name %q is reserved for host bindings", s.name)
 				return nil, gfWrapDiagnosticError("gflow.validate", err)
 			}
 			if s.exported {
@@ -237,7 +279,7 @@ func analyzeGFlow(source string, library bool) (*gfChecker, error) {
 			return nil, gfWrapDiagnosticError("gflow.validate", err)
 		}
 	}
-	checked, err := gfCheck(body)
+	checked, err := gfCheck(body, goPackages, moduleFunctions, moduleRecords)
 	if err != nil {
 		return nil, gfWrapDiagnosticError("gflow.check", err)
 	}
@@ -245,7 +287,11 @@ func analyzeGFlow(source string, library bool) (*gfChecker, error) {
 }
 
 func compileGFlow(source, packageName string, library bool) (string, error) {
-	checked, err := analyzeGFlow(source, library)
+	return compileGFlowWithOptions(source, packageName, library, GFlowOptions{})
+}
+
+func compileGFlowWithOptions(source, packageName string, library bool, options GFlowOptions) (string, error) {
+	checked, err := analyzeGFlowWithOptions(source, library, options)
 	if err != nil {
 		return "", err
 	}
@@ -255,6 +301,7 @@ func compileGFlow(source, packageName string, library bool) (string, error) {
 	} else {
 		g.out.WriteString(gfRuntimeSource)
 	}
+	g.recordTypes(checked, library)
 	for _, f := range checked.ordered {
 		fmt.Fprintf(&g.out, "\nfunc %s(gfState *gfRuntime", f.goName)
 		for _, b := range f.params {
@@ -297,7 +344,26 @@ func compileGFlow(source, packageName string, library bool) (string, error) {
 		g.statements(checked.program, nil)
 		g.out.WriteString("return nil\n}\n")
 	}
-	result, err := format.Source([]byte(g.out.String()))
+	generated := g.out.String()
+	if len(checked.goPackages) > 0 {
+		importBlock := strings.Index(generated, "import (\n")
+		if importBlock < 0 {
+			return "", gfWrapDiagnosticError("gflow.generate", errors.New("generated Go has no import block"))
+		}
+		importBlock += len("import (\n")
+		var imports strings.Builder
+		aliases := make([]string, 0, len(checked.goPackages))
+		for alias := range checked.goPackages {
+			aliases = append(aliases, alias)
+		}
+		sort.Strings(aliases)
+		for _, alias := range aliases {
+			pkg := checked.goPackages[alias]
+			fmt.Fprintf(&imports, "%s %q\n", pkg.goName, pkg.path)
+		}
+		generated = generated[:importBlock] + imports.String() + generated[importBlock:]
+	}
+	result, err := format.Source([]byte(generated))
 	if err != nil {
 		return "", gfWrapDiagnosticError("gflow.generate", fmt.Errorf("invalid generated gflow Go: %w", err))
 	}
@@ -360,6 +426,42 @@ func (g *gfGenerator) libraryRuntime(packageName string, checked *gfChecker) {
 	g.out.WriteString("}\n")
 }
 
+func (g *gfGenerator) recordTypes(checked *gfChecker, library bool) {
+	for _, record := range checked.recordOrder {
+		fmt.Fprintf(&g.out, "\ntype %s struct {\n", record.goName)
+		for _, field := range record.ordered {
+			fmt.Fprintf(&g.out, "%s %s\n", field.goName, gfTypeName(&gfType{mask: field.typ}))
+		}
+		g.out.WriteString("}\n")
+	}
+	if !library {
+		return
+	}
+	for _, record := range checked.recordOrder {
+		fmt.Fprintf(&g.out, "\nfunc gfValidateRecord%s(line int, value %s) %s {\n", record.goName, record.goName, record.goName)
+		hasText := false
+		for _, field := range record.ordered {
+			if field.typ == gfText {
+				hasText = true
+				break
+			}
+		}
+		if hasText {
+			g.out.WriteString("gfTextBytes := 0\n")
+		}
+		for _, field := range record.ordered {
+			switch field.typ {
+			case gfText:
+				fmt.Fprintf(&g.out, "if len(value.%s) > (1<<20)-gfTextBytes { gfAbort(line, \"record text exceeds the 1 MiB limit\") }\ngfTextBytes += len(value.%s)\n", field.goName, field.goName)
+				fmt.Fprintf(&g.out, "value.%s = gfTextJoin(line, value.%s)\n", field.goName, field.goName)
+			case gfFloat:
+				fmt.Fprintf(&g.out, "value.%s = gfFinite(line, value.%s)\n", field.goName, field.goName)
+			}
+		}
+		g.out.WriteString("return value\n}\n")
+	}
+}
+
 func gfLibraryValue(t *gfType, value string, line int) string {
 	switch t.mask {
 	case gfIntList, gfFloatList, gfTextList, gfBoolList:
@@ -368,6 +470,8 @@ func gfLibraryValue(t *gfType, value string, line int) string {
 		return fmt.Sprintf("gfTextJoin(%d, %s)", line, value)
 	case gfFloat:
 		return fmt.Sprintf("gfFinite(%d, %s)", line, value)
+	case gfRecord:
+		return fmt.Sprintf("gfValidateRecord%s(%d, %s)", t.record.goName, line, value)
 	default:
 		return value
 	}
@@ -404,9 +508,7 @@ func (g *gfGenerator) exportFunction(f *gfFunction) {
 	}
 	call.WriteString(")")
 	value := call.String()
-	if f.result.mask&gfList != 0 {
-		value = gfLibraryValue(f.result, value, f.result.line)
-	}
+	value = gfLibraryValue(f.result, value, f.result.line)
 	fmt.Fprintf(&g.out, "return %s, nil\n}\n", value)
 }
 
@@ -436,6 +538,8 @@ func gfTypeName(t *gfType) string {
 		return "[]string"
 	case gfBoolList:
 		return "[]bool"
+	case gfRecord:
+		return t.record.goName
 	}
 	return ""
 }
@@ -460,6 +564,8 @@ func gfLanguageTypeName(t *gfType) string {
 		return "list of text"
 	case gfBoolList:
 		return "list of boolean"
+	case gfRecord:
+		return t.record.name
 	}
 	return ""
 }
@@ -472,6 +578,8 @@ func gfZero(t *gfType) string {
 		return `""`
 	case gfBool:
 		return "false"
+	case gfRecord:
+		return t.record.goName + "{}"
 	}
 	return "0"
 }
@@ -487,7 +595,7 @@ func (g *gfGenerator) statements(body []*gfStmt, ensures []*gfExpr) {
 	for _, s := range body {
 		line := strconv.Itoa(s.line)
 		switch s.kind {
-		case "flow", "define":
+		case "flow", "define", "record":
 		case "let", "var", "const", "set", "increase", "decrease":
 			fmt.Fprintf(&g.out, "%s = %s\n", s.binding.goName, g.expression(s.exprs[0]))
 		case "say":
@@ -568,10 +676,21 @@ func (g *gfGenerator) expression(e *gfExpr) string {
 		return literal.String()
 	case "index":
 		return "gfIndex(" + line + ", " + args[0] + ", " + args[1] + ")"
+	case "field":
+		return args[0] + "." + e.field.goName
+	case "construct":
+		var fields []string
+		for i, name := range e.names {
+			fields = append(fields, e.typ.record.fields[name].goName+": "+args[i])
+		}
+		return e.typ.record.goName + "{" + strings.Join(fields, ", ") + "}"
 	case "name":
 		return e.binding.goName
 	case "call":
 		return e.function.goName + "(gfState" + gfArgumentSuffix(args) + ")"
+	case "goCall":
+		call := e.goFunc.pkg.goName + "." + e.goFunc.name + "(" + strings.Join(args, ", ") + ")"
+		return gfLibraryValue(e.typ, call, e.line)
 	case "interpolate":
 		return "gfTextJoin(" + line + gfArgumentSuffix(args) + ")"
 	case "join":

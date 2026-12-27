@@ -146,13 +146,94 @@ func TestIntegration(t *testing.T) {
 	}
 }
 
+func TestGFlowRecordLibraryInterop(t *testing.T) {
+	source := `record Person
+  name: text
+  age: whole
+  score: decimal
+  note: text
+  active: boolean
+end
+host Change(person: Person) returns Person
+export define Echo(person: Person) returns Person
+  ensures result.name is person.name
+  return person
+end
+export define ThroughHost(person: Person) returns Person
+  return Change(person)
+end
+`
+	generated, err := CompileGFlowLibrary(source, "records")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	files := map[string]string{
+		"go.mod":                               "module example.com/records\n\ngo 1.22\n",
+		filepath.Join("records", "records.go"): generated,
+		"host_test.go": `package host_test
+import (
+    "context"
+    "math"
+    "strings"
+    "testing"
+    "example.com/records/records"
+)
+func TestRecordInterop(t *testing.T) {
+    ctx := context.Background()
+    bindings := records.Bindings{
+        Change: func(_ context.Context, value records.Person) (records.Person, error) {
+            value.Name = "host:" + value.Name
+            value.Score += 1
+            return value, nil
+        },
+    }
+    input := records.Person{Name: "Ada", Age: 37, Score: 2.5, Note: "memo", Active: true}
+    got, err := records.Echo(ctx, bindings, input)
+    if err != nil || got != input { t.Fatalf("echo: %#v %v", got, err) }
+    got, err = records.ThroughHost(ctx, bindings, input)
+    if err != nil || got.Name != "host:Ada" || got.Score != 3.5 || input.Name != "Ada" { t.Fatalf("host copy: %#v %v %#v", got, err, input) }
+    oversized := input
+    oversized.Name = strings.Repeat("x", (1<<20)+1)
+    if _, err := records.Echo(ctx, bindings, oversized); err == nil || !strings.Contains(err.Error(), "text exceeds") { t.Fatalf("oversized input: %v", err) }
+    combined := input
+    combined.Name = strings.Repeat("n", 1<<19)
+    combined.Note = strings.Repeat("d", (1<<19)+1)
+    if _, err := records.Echo(ctx, bindings, combined); err == nil || !strings.Contains(err.Error(), "record text exceeds") { t.Fatalf("combined record text: %v", err) }
+    bindings.Change = func(_ context.Context, value records.Person) (records.Person, error) {
+        value.Score = math.Inf(1)
+        return value, nil
+    }
+    if _, err := records.ThroughHost(ctx, bindings, input); err == nil || !strings.Contains(err.Error(), "decimal arithmetic") { t.Fatalf("infinite host output: %v", err) }
+}
+`,
+	}
+	for name, content := range files {
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "go", "test", "./...")
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GOWORK=off")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("generated record library integration: %v\n%s", err, output)
+	}
+}
+
 func TestGFlowLibraryValidation(t *testing.T) {
 	cases := []struct{ source, packageName, message string }{
 		{"export define F(x: text) returns text\nreturn x\nend", "main", "package name"},
 		{"export define f(x: text) returns text\nreturn x\nend", "greeting", "uppercase"},
 		{"export define Bindings() returns text\nreturn \"x\"\nend", "greeting", "reserved"},
 		{"host Upper(x: text) returns text", "greeting", "at least one exported"},
-		{"export define F(x: number) returns text\nreturn \"x\"\nend", "greeting", "scalar type"},
+		{"export define F(x: number) returns text\nreturn \"x\"\nend", "greeting", "unknown record type"},
 		{"export define F(x: text) returns whole\nreturn x\nend", "greeting", "incompatible types"},
 		{"host Upper(x: text) returns text\nexport define F() returns text\nreturn Upper(1)\nend", "greeting", "incompatible types"},
 		{"export define F() returns text\nsay \"x\"\nreturn \"x\"\nend", "greeting", "cannot use say"},
