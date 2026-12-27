@@ -1,3 +1,3 @@
-module github.com/iTasks/Go-Flow
+module github.com/JVEngine/Go-Flow
 
 go 1.22

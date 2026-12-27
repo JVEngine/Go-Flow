@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/iTasks/Go-Flow/flow"
+	"github.com/JVEngine/Go-Flow/flow"
 )
 
 const validFlow = "flow \"test\"\nsay 1 + 2"
